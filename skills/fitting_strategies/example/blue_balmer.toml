@@ -1,0 +1,153 @@
+# Demonstrate the PDS 456 model structure on the bundled IRAS spectrum.
+# This is a syntax and tie check. Reassess the window, priors, masks, LSF,
+# template choice and component counts for the actual science target.
+# Broad He II shares the broad Hbeta core. Measure summed Hbeta, since
+# the two additional Gaussians can exchange labels.
+[run]
+output_dir = "out/blue_balmer"
+
+[data]
+file = "../../../example/data/iras07546_pipeline.fits"
+z_key = "REDSHIFT"
+e_bv_key = "EBV"
+extinction = true
+wave_min = 4200.0
+wave_max = 5700.0
+continuum_percentile = 15.0
+
+[fit]
+nlive = 400
+dlogz = 0.05
+max_iterations = 200000
+bound = "multi"
+device = "cpu"
+queue_size = 2
+rwalk_K = 80
+share_compilation = true
+
+[output]
+figures = "pdf"
+fit_plot = true
+thin = 1
+
+[model]
+require_priors = true
+
+[[model.component]]
+type = "PowerLaw1D"
+name = "Continuum"
+x_0 = 5500.0
+fixed = { x_0 = true }
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "0.2*continuum_level", upper = "4*continuum_level" }
+alpha = { kind = "uniform", lower = -5.0, upper = 5.0 }
+
+[[model.component]]
+type = "IronTemplate_tied"
+name = "FeII"
+template_name = "boroson1992"
+sigma_max = 8000.0
+n_components = 3
+z = 0.0
+fixed = { z = true }
+[model.component.ties]
+dv_c = "b_hbeta.dv_c"
+sigma_c = "b_hbeta.sigma_c"
+amp_w0 = "b_hbeta.amp_w0"
+dv_w0 = "b_hbeta.dv_w0"
+sigma_w0 = "b_hbeta.sigma_w0"
+amp_w1 = "b_hbeta.amp_w1"
+dv_w1 = "b_hbeta.dv_w1"
+sigma_w1 = "b_hbeta.sigma_w1"
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*continuum_level" }
+
+[[model.component]]
+type = "Line_MultiGauss"
+name = "b_hbeta"
+n_components = 3
+wavec = "@Hbeta"
+[model.component.priors]
+amp_c = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+amp_w0 = { kind = "uniform", lower = 0.0, upper = 1.0 }
+amp_w1 = { kind = "uniform", lower = 0.0, upper = 1.0 }
+dv_c = { kind = "uniform", lower = -2500.0, upper = 2500.0 }
+sigma_c = { kind = "uniform", lower = 300.0, upper = 8000.0 }
+dv_w0 = { kind = "uniform", lower = -6000.0, upper = 6000.0 }
+sigma_w0 = { kind = "uniform", lower = 300.0, upper = 8000.0 }
+dv_w1 = { kind = "uniform", lower = -6000.0, upper = 6000.0 }
+sigma_w1 = { kind = "uniform", lower = 300.0, upper = 8000.0 }
+
+[[model.component]]
+type = "Line_MultiGauss"
+name = "b_hgamma"
+n_components = 1
+wavec = "@Hgamma"
+[model.component.priors]
+amp_c = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+dv_c = { kind = "uniform", lower = -2500.0, upper = 2500.0 }
+sigma_c = { kind = "uniform", lower = 300.0, upper = 8000.0 }
+
+[[model.component]]
+type = "Line_MultiGauss_doublet"
+name = "OIII"
+n_components = 1
+wavec0 = "@OIII_5007"
+wavec1 = "@OIII_4959"
+[model.component.ties]
+amp_c1 = { kind = "doublet_ratio", ref = "OIII", ratio = 2.98 }
+[model.component.priors]
+amp_c0 = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+dv_c = { kind = "uniform", lower = -1000.0, upper = 1000.0 }
+sigma_c = { kind = "uniform", lower = 50.0, upper = 360.0 }
+
+[[model.component]]
+type = "Line_Gaussian"
+name = "n_hbeta"
+wavec = "@Hbeta"
+[model.component.ties]
+dv = "OIII.dv_c"
+sigma = "OIII.sigma_c"
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+
+[[model.component]]
+type = "Line_Gaussian"
+name = "n_hgamma"
+wavec = "@Hgamma"
+[model.component.ties]
+dv = "OIII.dv_c"
+sigma = "OIII.sigma_c"
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+
+[[model.component]]
+type = "Line_Gaussian"
+name = "OIII4363"
+wavec = "@OIII_4363"
+[model.component.ties]
+dv = "OIII.dv_c"
+sigma = "OIII.sigma_c"
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+
+[[model.component]]
+type = "Line_Gaussian"
+name = "HeII"
+wavec = "@HeII_4686"
+[model.component.ties]
+dv = "OIII.dv_c"
+sigma = "OIII.sigma_c"
+[model.component.priors]
+amplitude = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }
+
+[[model.component]]
+type = "Line_MultiGauss"
+name = "b_heii"
+n_components = 1
+wavec = "@HeII_4686"
+[model.component.ties]
+dv_c = "b_hbeta.dv_c"
+sigma_c = "b_hbeta.sigma_c"
+[model.component.priors]
+amp_c = { kind = "loguniform", lower = "1e-3*continuum_level", upper = "3*max_flux" }

@@ -116,7 +116,7 @@ galspec.Line_MultiGauss(
         'amp_w0': 0.3,      # Relative amplitude of wind 0
         'dv_w0': 500,       # Velocity offset of wind 0 (km/s)
         'sigma_w0': 1500,   # Dispersion of wind 0 (km/s)
-        # Add amp_w1, dv_w1, sigma_w1 for more components
+        'amp_w1': 0.1, 'dv_w1': -300, 'sigma_w1': 2500,
     },
     name='broad_line'
 )
@@ -133,7 +133,10 @@ galspec.Line_MultiGauss(
   - `dv_w{i}`: Velocity offset of wind i (km/s) (bounds: (-8000, 8000))
   - `sigma_w{i}`: Dispersion of wind i (km/s) (bounds: (0, 10000))
 
-**Usage**: Complex broad line profiles with multiple kinematic components (core + winds).
+**Usage**: For a broad Balmer line, the core belongs to the broad profile.
+Model narrow emission separately. Each additional Gaussian has peak
+`amp_c * amp_w{i}`, centre `dv_c + dv_w{i}` and dispersion `sigma_w{i}`.
+Use the summed profile for broad-line measurements.
 
 **Example**:
 ```python
@@ -199,6 +202,7 @@ o3_wing = galspec.Line_MultiGauss_doublet(
     wavec1=line_wave_dict['OIII_4959'],
     name='OIII_wing'
 )
+o3_wing.amp_c1.tied = galspec.tie_MultiGauss_doublet_ratio('OIII_wing', 2.98)
 ```
 
 ---

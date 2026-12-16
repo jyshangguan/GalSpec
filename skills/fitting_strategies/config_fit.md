@@ -4,15 +4,15 @@
 file declares the data, the model and the sampler; `python -m galspec.pipeline` does
 the rest and writes per-source outputs plus a JSON/HTML report.
 
-**When to use it**: the model is known and the job is repetition --
+When the user requests a config file, supply TOML read by `galspec.pipeline`,
+even for one exploratory fit. A script reading its own settings does not exercise
+this mode. If the schema cannot express the required model, identify the missing
+feature. When Python is appropriate, follow `example/fit_iras07546_jax.ipynb`
+with the constructors, ties, priors and sampler visible in order. Avoid wrapper
+layers. Keep the requested GalSpec classes and sampler.
 
-- the same model for many spectra (`glob`, `files`, a catalog);
-- a reproducible fit that a paper can quote as a file rather than a script;
-- a batch to run overnight/weekend and inspect afterwards.
-
-**When not to use it**: the model is still being designed. Build it with the Python
-API first (`skills/function_reference/*`, `galspec.jax_models`), because a
-configuration cannot invent a component the package does not have.
+For weak narrow lines and Fe II tied to broad Hβ, see the
+[worked example](type1_agn.md#choose-the-line-model).
 
 The reference file is `example/fit_iras07546_config.toml`: the 17-component,
 27-parameter model of `example/fit_iras07546_jax.py`, checked against that script
@@ -27,10 +27,19 @@ python -m galspec.pipeline fit.toml --dry-run   # read + validate + list, no sam
 python -m galspec.pipeline fit.toml             # the fit
 ```
 
-`--dry-run` is not decoration: it is the fastest way to catch a wrong path, a wrong
-column name, a missing prior or an empty sampling box, and it prints the resolved
-tokens (`peak_flux`, `continuum_level`, ...), the free parameters, and the ones that
-took a default prior. Run it before every long fit.
+Check the dry-run's source, redshift, retained pixels, rest-frame limits, model
+names and free count. Inspect the resolved model for tie targets and priors.
+A plausible count alone cannot detect a tie to the wrong line. Check internal
+gaps in the loaded spectrum, especially for a joint fit. Record the actual input
+file and HDUs and how they derive from the final combined spectrum. For an
+already dereddened rest-frame input, ensure the effective loader redshift is
+zero (check header overrides) and `extinction = false`.
+
+Set `[fit].dlogz` explicitly when requested. PDS 456 used `0.05`. Check the
+JNesty FITS keywords `CONVERGE`, `DLZ`, `DLZTHR` and `THIN` after fitting.
+If multiple modes are plausible, compare independent seeds using maximum log
+likelihood, evidence with errors and weighted line measurements. A stopping
+criterion alone cannot establish agreement between modes.
 
 ---
 

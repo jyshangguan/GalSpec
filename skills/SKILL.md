@@ -1,7 +1,7 @@
 ---
 name: galspec
-description: Use this skill when the user asks to use GalSpec to fit a spectrum, do spectral fitting with GalSpec, or fit AGN or galaxy emission-line or absorption-line spectra with GalSpec.
-version: 1.1.0
+description: Fit AGN, quasar and galaxy spectra with GalSpec, including broad Balmer decomposition, narrow lines, Fe II, R_FeII, absorption, native TOML configuration and JNesty nested sampling.
+version: 1.2.0
 ---
 
 # GalSpec Spectral Fitting
@@ -12,7 +12,7 @@ and galaxy spectra with emission and absorption lines.
 GalSpec should be available as the Python package `galspec`.
 
 If code or local package inspection is needed, first locate the installed package with Python, for example:
-`python -c “import inspect, pathlib, galspec; print(pathlib.Path(inspect.getfile(galspec)).resolve())”`
+`python -c "import inspect, pathlib, galspec; print(pathlib.Path(inspect.getfile(galspec)).resolve())"`
 
 This skill helps with:
 - fitting spectra with GalSpec
@@ -59,7 +59,22 @@ Also use this skill when the user asks to:
 Before proposing a fitting plan, first identify the task type and read the
 relevant documentation.
 
-### Read `fitting_strategies/narrow_line_template.md` first if the request mentions:
+### Choose the native model before writing code
+
+Use GalSpec components in the actual fit, including likelihood evaluations and
+saved results. Keep rebinning and masks in data preparation. Check the package's
+LSF support before proposing a custom profile. If a requested feature seems to
+require a replacement model or a change to the science assumptions, explain the
+limitation and ask before proceeding.
+
+For quasars, Hα/Hβ/Hγ, Fe II or R_FeII, start with the
+[Type 1 model choices](fitting_strategies/type1_agn.md#choose-the-line-model).
+Use `Line_MultiGauss` for broad Balmer lines. Without a reliable narrow template,
+use `Line_Gaussian` for narrow singlets and `Line_MultiGauss_doublet(n_components=1)`
+for narrow pairs, sharing one narrow velocity and dispersion. Check fixed ratios
+and Fe II ties before sampling. Apply all relevant routes together.
+
+### Consult `fitting_strategies/narrow_line_template.md` to assess a template for:
 - `[S II]`, `S II`
 - `[N II]`, `N II`
 - `[O III]`, `O III`
@@ -84,7 +99,7 @@ relevant documentation.
 - `broad absorption line`
 
 ### Read `fitting_strategies/config_fit.md` first if the request mentions:
-- a TOML configuration file, `fit.toml`, "the config mode", `[data]`/`[model]`/`[fit]`
+- “config”, “config file”, a TOML configuration file, `fit.toml`, "the config mode", `[data]`/`[model]`/`[fit]`
 - `python -m galspec.pipeline`, "run it from a file", `--dry-run`
 - fitting a **sample** or a batch of spectra with one model (`glob`, `files`,
   `catalog`), overnight/weekend runs, reproducible fits for a paper
@@ -103,9 +118,8 @@ relevant documentation.
 - "does this line need a wing/second component", "the forbidden lines have wings",
   a gated extra component on a single line
 
-The astropy twins (`galspec.*`) and the JAX twins (`galspec.jax_models.*`) share
-class names and keyword arguments, so a model can be moved between backends
-with no rewriting; only the sampler and the array handling differ.
+Check the selected backend's constructor and tie syntax. In particular,
+`IronTemplate_tied` uses different interfaces in Astropy and JAX/TOML.
 
 ### Always worth a minute, whatever the request
 Before adding any component, bin the residual of the current model in velocity
@@ -142,16 +156,16 @@ When this skill is used:
    - redshift
    - instrumental resolution or LSF information
 4. Choose model components appropriate for the task.
-5. Start with an LSQ fit to obtain reasonable initial parameters.
-6. Refine with MCMC or dynesty if uncertainty estimation is needed.  If a GPU
-   is available, use the JAX twins plus `JNesty_Fit` instead -- the model is
-   identical and the sampler is 10-100x faster
-   (`function_reference/gpu_jax_fitting.md`).
-7. Once the model is settled and the job is *repetition* -- one spectrum to
-   reproduce, or a sample that shares a model -- move it into a TOML file and run
-   `python -m galspec.pipeline` (`fitting_strategies/config_fit.md`).  Validate
-   with `--dry-run`, which prints the resolved tokens and the free parameters.
+5. Honor the requested sampler and stopping rule. LSQ can help diagnose
+   residuals or initialize MCMC. Native nested sampling draws from priors.
+6. For a config request, start with [GalSpec TOML](fitting_strategies/config_fit.md)
+   even for one spectrum. Run `python -m galspec.pipeline fit.toml --dry-run`
+   and check the data, components, free parameters and ties before fitting.
+7. Check convergence and plot the decomposition and residuals with GalSpec.
+
 8. Clearly report:
+   - exact input file/HDU, preprocessing, fitted rest-frame span and masked gaps
+   - sampler, stopping settings and achieved convergence
    - model components
    - parameter ties
    - assumptions
@@ -191,36 +205,18 @@ When this skill is used:
 ### Basic example
 
 ```python
-import numpy as np
 import galspec
 from galspec.utils import line_wave_dict
-from astropy.modeling import fitting
+from astropy.modeling import fitting, models
 
-# Load your spectrum
-wave, flux, ferr = load_your_spectrum()
-
-# Continuum + one Gaussian line
-cont = galspec.WindowedPowerLaw1D(
-    amplitude=1.0,
-    x_0=5000,
-    alpha=-1.0,
-    x_min=4500,
-    x_max=5500,
-)
-
-line = galspec.Line_Gaussian(
-    amplitude=1.0,
-    dv=0,
-    sigma=500,
-    wavec=line_wave_dict["Halpha"],
-)
+# wave, flux, ferr are valid rest-frame samples near Hα, ferr is 1σ.
+cont = models.PowerLaw1D(amplitude=1., x_0=6500., alpha=1., fixed={'x_0': True})
+line = galspec.Line_Gaussian(amplitude=1., dv=0, sigma=500,
+                            wavec=line_wave_dict['Halpha'])
 
 model = cont + line
 
 # LSQ fit
 fitter = fitting.LevMarLSQFitter()
-model_lsq = fitter(model, wave, flux, weights=1 / ferr**2)
-
-# MCMC fit
-mcmc = galspec.MCMC_Fit(model_lsq, wave, flux, ferr, nwalkers=50, nsteps=1000)
-samples, model_fit, param_names = mcmc.fit()
+model_lsq = fitter(model, wave, flux, weights=1 / ferr)
+```

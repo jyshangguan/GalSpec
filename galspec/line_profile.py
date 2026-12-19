@@ -6,6 +6,8 @@ from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
 from .constants import ls_km
 from .utils import line_wave_dict
+from astropy import constants as const
+from astropy import units as u
 
 line_funcs = ['Line_template', 'Line_template_doublet', 'Line_GaussHermite',
               'Line_GaussHermite_doublet', 'Line_Gaussian', 'Line_MultiGauss',
@@ -729,6 +731,36 @@ class Line_Absorption(Fittable1DModel):
         f = 1 - Cf + Cf* np.exp(-1*tau_v)
 
         return f
+
+    def column_density(self, f_osc, log=False):
+        """
+        Calculate the column density of the absorbing species
+        in the lower energy level of the transition.
+    
+        Parameters
+        ----------
+        f_osc : float
+            Absorption oscillator strength.
+        log : bool, optional
+            Return log10 of the column density if True.
+    
+        Returns
+        -------
+        float or ndarray
+            Column density in cm^-2, or log10(N / cm^-2).
+        """
+        tau0 = 10**self.logtau0.value
+        sigma = self.sigma.value * u.km / u.s
+        wavec = self.wavec.value * u.AA
+    
+        N = (
+            np.sqrt(2 * np.pi)
+            * const.m_e.cgs * const.c.cgs
+            / (np.pi * const.e.esu**2)
+            * tau0 * sigma / (f_osc * wavec)
+        ).to_value(u.cm**-2)
+    
+        return np.log10(N) if log else N
 
 
 class Line_Absorption_doublet(Fittable1DModel):

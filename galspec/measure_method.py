@@ -123,8 +123,8 @@ def line_absorption_ew(model, model_names, wave_rest):
     if len(flux_list) == 0:
         return np.nan
 
-    flux = np.product(flux_list, axis=0)
-    ew = np.trapz((1 - flux), wave_rest)
+    flux = np.prod(flux_list, axis=0)
+    ew = np.trapezoid((1 - flux), wave_rest)
     return ew
 
 def cont_flux(model, model_names, wave_rest, x0):

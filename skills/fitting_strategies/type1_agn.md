@@ -1,5 +1,58 @@
 # Type 1 AGN Spectral Fitting Strategy
 
+## Choose the line model
+
+Start from the [strong AGN walkthrough](https://jyshangguan.github.io/GalSpec/example_strong_agn.html)
+(`docs/source/example_strong_agn.rst` in the checkout). Match its use of native
+components and explicit ties. Choose the anchor line and window for the target.
+For a joint fit, use one likelihood over the requested rest-frame interval.
+Show any gaps from masking or missing coverage. Ask before changing the window,
+component counts, physical ties or sampler specified by the user.
+
+| Component | Native GalSpec model | Checks before fitting |
+|---|---|---|
+| Broad Balmer | `Line_MultiGauss(n_components=N)` per line | N includes the broad core. The narrow line is separate. One Gaussian uses `N=1`. |
+| Reliable measured narrow profile | `Line_template`, `Line_template_doublet` | Check for blends, wings and consistent widths across species. Share the velocity. |
+| No reliable template | `Line_Gaussian` and `Line_MultiGauss_doublet(n_components=1)` | Fit a common narrow velocity and dispersion. Tie singlet `dv`, `sigma` and other doublets' `dv_c`, `sigma_c` to the anchor's `dv_c`, `sigma_c`. |
+| Fe II following broad Hβ | `IronTemplate_tied` | Match Hβ's N and [tie every kernel parameter](../function_reference/iron_templates.md#irontemplate_tied). Keep Fe II amplitude free. |
+
+Put the stronger member first for fixed-ratio pairs. Tie `amp_c1` to
+`amp_c0 / ratio` with `doublet_ratio` in TOML. The GalSpec examples use
+5007/4959 = 2.98 for [O III], 6583/6548 = 2.96 for [N II] and 6300/6364 = 3.00
+for [O I]. These are **peak** ratios. For equal velocity widths the integrated
+ratio is the peak ratio times `wavec0 / wavec1`. Leave the density-sensitive
+[S II] amplitudes independent unless a physical constraint is supplied.
+
+### Worked example without a narrow template
+
+Run this from the GalSpec checkout with its JAX environment. The
+[complete TOML](example/blue_balmer.toml) uses the bundled IRAS spectrum to
+exercise the PDS 456 model choices. The IRAS science example uses a measured
+template and Hα as its Fe II anchor. This exercise deliberately uses Hβ.
+
+```bash
+python -m galspec.pipeline skills/fitting_strategies/example/blue_balmer.toml --dry-run
+```
+
+Expect 10 components and 23 free parameters. For this 4200–5700 Å example,
+broad Hβ has three Gaussians, broad Hγ one. Only `OIII.dv_c` and `OIII.sigma_c`
+are free narrow kinematics. Check eight Fe II ties and one free Fe II amplitude.
+These counts and this window describe the example only. Adapt `[data]`, priors
+and masks before fitting another source. See [native config mode](config_fit.md).
+
+Plot the decomposition and residuals with `galspec.plot.plot_fit_jax` for JAX
+or `galspec.plot.plot_fit` for Astropy. To isolate broad Hβ, plot
+`data - (total_model - broad_Hbeta)` against the summed broad Hβ model, retaining
+masked gaps. Check that components sum to the total and the isolated residual
+equals the full residual. Measure widths on the sum for each posterior draw.
+For EV1, state the R_FeII convention, e.g. rest EW(Fe II 4434–4684 Å) divided by
+rest EW(broad Hβ), and specify the continuum. Use paired draws and posterior
+weights. Flag extrapolation and sensitivity to masks or arm calibration.
+
+The two-stage examples below apply when a template passes the checks above.
+For weak lines, skip template extraction and use the shared Gaussian model
+throughout. The LSQ/MCMC examples are optional for a native nested fit.
+
 ## Overview
 
 This guide provides a detailed strategy for fitting Type 1 AGN and BAL QSO spectra using GalSpec. The approach is based on the methodology from Shangguan et al. (2026), developed for studying low-redshift broad absorption line quasars.
@@ -45,9 +98,9 @@ GalSpec was developed for the study of low-redshift BAL QSOs with the following 
 11. [Physical Measurements](#physical-measurements)
 12. [Complete Example](#complete-example)
 
-## Two-Stage Fitting Strategy ⭐ **READ THIS FIRST**
+## Two-Stage Fitting Strategy
 
-**Critical Principle**: Fit narrow lines **first**, generate a template, then use that template for all subsequent fitting. This dramatically reduces free parameters and prevents degeneracies between broad and narrow components.
+For a clean, representative narrow line, measure its shape before fitting the broad complexes.
 
 ### Why This Strategy Matters
 
@@ -86,7 +139,7 @@ When fitting Type 1 AGN spectra, the narrow forbidden lines (FWHM ~100-500 km/s)
 
 2. **Fit with Gaussian components**:
    - Use as many Gaussians as needed to capture the profile
-   - Do NOT use `Line_template` yet — use individual `Line_Gaussian` or `Line_MultiGauss` components
+   - Do NOT use `Line_template` yet — use `Line_MultiGauss_doublet` for a pair or `Line_Gaussian` / `Line_MultiGauss` for a singlet
    - Example: 2-3 Gaussians for [S II] doublet
 
 3. **Save the template**:
@@ -153,7 +206,7 @@ When fitting Type 1 AGN spectra, the narrow forbidden lines (FWHM ~100-500 km/s)
 model = cont + bha_simple + nha
 
 # bha_simple: 1 component only
-bha_simple = sagan.Line_MultiGauss(
+bha_simple = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=50.0,
     dv_c=0,
@@ -172,7 +225,7 @@ model = cont + bha_simple + nha + nn2 + ns2
 #### Level 3: Add Broad Line Components
 ```python
 # Now that narrow lines are constrained, add more broad components
-bha_complex = sagan.Line_MultiGauss(
+bha_complex = galspec.Line_MultiGauss(
     n_components=2,  # Added second component
     amp_c=50.0,
     dv_c=0,
@@ -189,7 +242,7 @@ model = cont + bha_complex + nha + nn2 + ns2
 #### Level 4: Add Absorption (if BAL)
 ```python
 # Add absorption trough
-aha = sagan.Line_Absorption(logtau0=1.0, dv=-100, sigma=50, Cf=0.3,
+aha = galspec.Line_Absorption(logtau0=1.0, dv=-100, sigma=50, Cf=0.3,
                             wavec=line_wave_dict['Halpha'])
 
 model = (cont + bha_complex) * aha + nha + nn2 + ns2
@@ -326,7 +379,7 @@ Start: Continuum + ALL narrow lines (template) + 1 broad Gaussian
         └─ Repeat evaluation
 ```
 
-**IMPORTANT**: Do NOT add narrow lines iteratively - include ALL narrow lines from the start using the template. Only iterate on broad line components.
+Keep the chosen narrow-line model consistent when comparing broad component counts.
 
 ### Practical Example: Hα Region
 
@@ -413,7 +466,7 @@ Lower BIC = better model (accounting for complexity).
 ### How to Use BIC
 
 ```python
-from sagan.utils import calculate_bic
+from galspec.utils import calculate_bic
 
 # Fit simple model (1 component)
 model_simple = fitter(model_1comp, wave, flux, weights=1/error**2)
@@ -526,8 +579,8 @@ if bic2 < bic1 - 10:
 import numpy as np
 import matplotlib.pyplot as plt
 from astropy.modeling import models, fitting
-import sagan
-from sagan.utils import line_wave_dict, line_label_dict
+import galspec
+from galspec.utils import line_wave_dict, line_label_dict
 from extinction import ccm89, remove
 
 # Constants
@@ -624,7 +677,7 @@ fig, ax = plt.subplots(figsize=(14, 6))
 ax.plot(wave_rest, flux, 'k-', linewidth=1)
 
 # 2. Mark major features
-from sagan.utils import line_wave_dict
+from galspec.utils import line_wave_dict
 ax.axvline(line_wave_dict['Halpha'], color='r', linestyle='--', alpha=0.7, label='Hα')
 ax.axvline(line_wave_dict['Hbeta'], color='b', linestyle='--', alpha=0.7, label='Hβ')
 ax.axvline(line_wave_dict['Hgamma'], color='orange', linestyle='--', alpha=0.5, label='Hγ')
@@ -679,12 +732,11 @@ For objects with **very broad lines** (FWHM > 5000 km/s):
 
 ## Stage 1: Create Narrow Line Template
 
-**Timing**: This is the FIRST step after data preparation and redshift verification.
+**Timing**: Only for the empirical template branch, after checking the data and redshift.
 
 **Purpose**: Extract the intrinsic narrow line profile shape from a clean, isolated line region.
 
-**Key Principle**: All narrow forbidden lines share the same profile shape. Once extracted,
-this template will be used for ALL subsequent narrow line fitting.
+**Assumption to test**: the narrow lines share a common profile shape.
 
 > **⚠️ CRITICAL: Do NOT use [N II] for the narrow line template**
 >
@@ -695,9 +747,8 @@ this template will be used for ALL subsequent narrow line fitting.
 > See [Narrow Line Template Guide](narrow_line_template.md) for detailed explanation.
 >
 
-**Note**: If narrow lines have S/N < 20, use a fixed-width Gaussian template based on
-instrumental resolution. See [Narrow Line Template Guide](narrow_line_template.md)
-section "Option 3: Fixed-Width Gaussian (FALLBACK - Low S/N)" for details.
+If no clean profile can be measured, return to the
+[shared Gaussian model](#choose-the-line-model).
 
 ### Choose Your Template Source
 
@@ -747,8 +798,8 @@ o3_mask = (velc_o3 > -300) & (velc_o3 < 200)  # Keep only core
 **BEST PRACTICE**: For doublets, use `Line_MultiGauss_doublet` to tie kinematics:
 
 ```python
-from sagan.continuum import WindowedPowerLaw1D
-from sagan.utils import line_wave_dict
+from galspec.continuum import WindowedPowerLaw1D
+from galspec.utils import line_wave_dict
 
 # Local continuum (power-law for small range)
 cont_local = WindowedPowerLaw1D(
@@ -761,7 +812,7 @@ cont_local = WindowedPowerLaw1D(
 )
 
 # RECOMMENDED: Use Line_MultiGauss_doublet for [S II]
-sii_doublet = sagan.Line_MultiGauss_doublet(
+sii_doublet = galspec.Line_MultiGauss_doublet(
     n_components=1,
     amp_c0=8.0,     # [S II] 6716 amplitude
     amp_c1=6.0,     # [S II] 6731 amplitude
@@ -787,7 +838,7 @@ model_init = cont_local + sii_doublet
 If the profile requires more than one component per line:
 
 ```python
-sii_doublet = sagan.Line_MultiGauss_doublet(
+sii_doublet = galspec.Line_MultiGauss_doublet(
     n_components=2,  # Core + wing
     amp_c0=8.0,     # Core: [S II] 6716
     amp_c1=6.0,     # Core: [S II] 6731
@@ -970,17 +1021,17 @@ When using `Line_template` with the narrow line template:
 
 ```python
 # All narrow lines share ONE dv parameter
-nha = sagan.Line_template(template_velc=velc_temp, template_flux=flux_temp,
+nha = galspec.Line_template(template_velc=velc_temp, template_flux=flux_temp,
                           amplitude=estimate, dv=0,  # ← Initial guess, FREE to vary!
                           wavec=line_wave_dict['Halpha'], name='nHalpha')
 
-nii_6583 = sagan.Line_template(template_velc=velc_temp, template_flux=flux_temp,
+nii_6583 = galspec.Line_template(template_velc=velc_temp, template_flux=flux_temp,
                              amplitude=estimate, dv=0,
                              wavec=line_wave_dict['NII_6583'], name='NII_6583')
 
 # Tie [N II] to narrow Hα (skip nHalpha in the loop!)
 for ln in ['NII_6583', 'NII_6548']:
-    model[ln].dv.tied = sagan.tie_template_dv('nHalpha')
+    model[ln].dv.tied = galspec.tie_template_dv('nHalpha')
 
 # Result: ONE free dv parameter for all narrow lines
 # Fitted value tells us the narrow line velocity shift
@@ -1024,7 +1075,7 @@ print(f"Template shape: {velc_temp.shape}")
 
 ```python
 # Continuum
-cont_ha = sagan.WindowedPowerLaw1D(
+cont_ha = galspec.WindowedPowerLaw1D(
     amplitude=9.0,
     x_0=6550.,
     alpha=1.5,
@@ -1034,7 +1085,7 @@ cont_ha = sagan.WindowedPowerLaw1D(
 )
 
 # Broad Hα: 2-3 components (core + winds)
-bha = sagan.Line_MultiGauss(
+bha = galspec.Line_MultiGauss(
     n_components=3,
     amp_c=48.0,          # Core amplitude
     dv_c=-100,           # Core velocity shift (km/s)
@@ -1051,7 +1102,7 @@ bha = sagan.Line_MultiGauss(
 
 # ===== ALL NARROW LINES USE THE SAME TEMPLATE =====
 # Narrow Hα
-nha = sagan.Line_template(
+nha = galspec.Line_template(
     template_velc=velc_temp,    # ← From Stage 1
     template_flux=flux_temp,    # ← From Stage 1
     amplitude=50.0,
@@ -1061,14 +1112,14 @@ nha = sagan.Line_template(
 )
 
 # [N II] doublet
-nn2 = sagan.Line_template(
+nn2 = galspec.Line_template(
     template_velc=velc_temp,    # ← Same template
     template_flux=flux_temp,    # ← Same template
     amplitude=9.0,
     dv=10,
     wavec=line_wave_dict['NII_6583'],
     name='NII_6583'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,    # ← Same template
     template_flux=flux_temp,    # ← Same template
     amplitude=3.0,  # Will be tied to NII_6583
@@ -1078,14 +1129,14 @@ nn2 = sagan.Line_template(
 )
 
 # [S II] doublet
-ns2 = sagan.Line_template(
+ns2 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=10.0,
     dv=10,
     wavec=line_wave_dict['SII_6716'],
     name='SII_6716'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=8.0,  # FREE parameter (not tied)
@@ -1095,14 +1146,14 @@ ns2 = sagan.Line_template(
 )
 
 # [O I] doublet
-no1 = sagan.Line_template(
+no1 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=6.0,
     dv=10,
     wavec=line_wave_dict['OI_6300'],
     name='OI_6300'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=2.0,  # Will be tied to OI_6300
@@ -1112,7 +1163,7 @@ no1 = sagan.Line_template(
 )
 
 # Hα absorption (if BAL QSO)
-aha = sagan.Line_Absorption(
+aha = galspec.Line_Absorption(
     logtau0=2.0,
     dv=-160,
     sigma=40,
@@ -1124,7 +1175,7 @@ aha = sagan.Line_Absorption(
 # Combine: absorption multiplies broad + continuum
 # Then add narrow lines (no absorption on narrow forbidden lines)
 b_lines = (bha + cont_ha) * aha
-b_lines = sagan.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
+b_lines = galspec.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
 n_lines = nha + nn2 + ns2 + no1
 m_init_ha = b_lines + n_lines
 ```
@@ -1135,14 +1186,14 @@ m_init_ha = b_lines + n_lines
 
 ```python
 # 1. Tie doublet amplitude ratios (theoretical values)
-m_init_ha['NII_6548'].amplitude.tied = sagan.tie_template_amplitude('NII_6583', ratio=2.96)
-m_init_ha['OI_6364'].amplitude.tied = sagan.tie_template_amplitude('OI_6300', ratio=3.0)
+m_init_ha['NII_6548'].amplitude.tied = galspec.tie_template_amplitude('NII_6583', ratio=2.96)
+m_init_ha['OI_6364'].amplitude.tied = galspec.tie_template_amplitude('OI_6300', ratio=3.0)
 # Note: [S II] ratio is physics-dependent, leave FREE
 
 # 2. Tie ALL narrow line velocities to nHalpha (skip nHalpha itself!)
 narrow_lines_ha = ['NII_6583', 'NII_6548', 'SII_6716', 'SII_6731', 'OI_6300', 'OI_6364']
 for ln in narrow_lines_ha:
-    m_init_ha[ln].dv.tied = sagan.tie_template_dv('nHalpha')
+    m_init_ha[ln].dv.tied = galspec.tie_template_dv('nHalpha')
 
 # Now we have ONLY 1 free velocity parameter for ALL narrow lines!
 print(f"Narrow line velocity parameter: {m_init_ha['nHalpha'].dv.value:.1f} km/s")
@@ -1166,7 +1217,7 @@ print(f"Narrow line velocity parameter: {m_init_ha['nHalpha'].dv.value:.1f} km/s
 
 ```python
 # Continuum
-cont_hb = sagan.WindowedPowerLaw1D(
+cont_hb = galspec.WindowedPowerLaw1D(
     amplitude=12.0,
     x_0=5100.,
     alpha=1.1,
@@ -1176,7 +1227,7 @@ cont_hb = sagan.WindowedPowerLaw1D(
 )
 
 # Iron template (optional, depends on data quality)
-iron = sagan.IronTemplate(
+iron = galspec.IronTemplate(
     amplitude=0.8,
     stddev=900/2.3548,
     z=0.003,
@@ -1184,7 +1235,7 @@ iron = sagan.IronTemplate(
 )
 
 # Broad Hβ: 2 components
-bhb = sagan.Line_MultiGauss(
+bhb = galspec.Line_MultiGauss(
     n_components=2,
     amp_c=12.0,
     dv_c=-100,
@@ -1197,7 +1248,7 @@ bhb = sagan.Line_MultiGauss(
 )
 
 # Broad Hγ: 1 component
-bhg = sagan.Line_MultiGauss(
+bhg = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=7.0,
     dv_c=-100,
@@ -1208,7 +1259,7 @@ bhg = sagan.Line_MultiGauss(
 
 # ===== ALL NARROW LINES USE THE SAME TEMPLATE FROM STAGE 1 =====
 # Narrow Hβ
-nhb = sagan.Line_template(
+nhb = galspec.Line_template(
     template_velc=velc_temp,    # ← Same template as Hα region
     template_flux=flux_temp,    # ← Same template as Hα region
     amplitude=6.0,
@@ -1218,14 +1269,14 @@ nhb = sagan.Line_template(
 )
 
 # [O III] core (narrow)
-no3 = sagan.Line_template(
+no3 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=44.0,
     dv=10,
     wavec=line_wave_dict['OIII_5007'],
     name='OIII_5007'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=15.0,
@@ -1235,7 +1286,7 @@ no3 = sagan.Line_template(
 )
 
 # [O III] blue wing: 2 components (broad, asymmetric)
-no3_w = sagan.Line_MultiGauss_doublet(
+no3_w = galspec.Line_MultiGauss_doublet(
     n_components=2,
     amp_c0=65.0,
     amp_c1=22.0,
@@ -1250,7 +1301,7 @@ no3_w = sagan.Line_MultiGauss_doublet(
 )
 
 # He II 4686 (broad + narrow)
-bhe2 = sagan.Line_MultiGauss(
+bhe2 = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=2.0,
     dv_c=-300,
@@ -1259,7 +1310,7 @@ bhe2 = sagan.Line_MultiGauss(
     name='Broad HeII'
 )
 
-nhe2 = sagan.Line_template(
+nhe2 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1269,7 +1320,7 @@ nhe2 = sagan.Line_template(
 )
 
 # [O III] 4363 (narrow + wing)
-no3_4360 = sagan.Line_template(
+no3_4360 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1278,7 +1329,7 @@ no3_4360 = sagan.Line_template(
     name='OIII_4363'
 )
 
-no3_4360_w = sagan.Line_MultiGauss(
+no3_4360_w = galspec.Line_MultiGauss(
     n_components=2,
     amp_c=6.0,
     dv_c=-70,
@@ -1291,7 +1342,7 @@ no3_4360_w = sagan.Line_MultiGauss(
 )
 
 # Narrow Hγ
-nhg = sagan.Line_template(
+nhg = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1301,7 +1352,7 @@ nhg = sagan.Line_template(
 )
 
 # Absorption (if BAL QSO)
-ahb = sagan.Line_Absorption(
+ahb = galspec.Line_Absorption(
     logtau0=1.15,
     dv=-160,
     sigma=40,
@@ -1310,7 +1361,7 @@ ahb = sagan.Line_Absorption(
     name='Abs. Hbeta'
 )
 
-ahg = sagan.Line_Absorption(
+ahg = galspec.Line_Absorption(
     logtau0=0.7,
     dv=-160,
     sigma=40,
@@ -1321,7 +1372,7 @@ ahg = sagan.Line_Absorption(
 
 # Combine
 b_lines = (bhb + bhg + cont_hb) * ahb * ahg + bhe2
-b_lines = sagan.convolve_lsf(b_lines, wavec=bhb.wavec, resolving_power=resolving_power)
+b_lines = galspec.convolve_lsf(b_lines, wavec=bhb.wavec, resolving_power=resolving_power)
 m_init_hb = b_lines + iron + nhb + nhe2 + no3 + no3_w + nhg + no3_4360 + no3_4360_w
 ```
 
@@ -1329,19 +1380,19 @@ m_init_hb = b_lines + iron + nhb + nhe2 + no3 + no3_w + nhg + no3_4360 + no3_436
 
 ```python
 # [O III] doublet ratios
-m_init_hb['OIII_4959'].amplitude.tied = sagan.tie_template_amplitude('OIII_5007', ratio=2.98)
-m_init_hb['OIII_4959_w'].amp_c0.tied = sagan.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
+m_init_hb['OIII_4959'].amplitude.tied = galspec.tie_template_amplitude('OIII_5007', ratio=2.98)
+m_init_hb['OIII_4959_w'].amp_c0.tied = galspec.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
 
 # Tie ALL narrow line velocities to nHalpha (or nHbeta)
 # This ensures consistency across the entire spectrum!
 narrow_lines_hb = ['nHbeta', 'OIII_5007', 'OIII_4959', 'nHeII_4686',
                    'nHgamma', 'OIII_4363']
 for ln in narrow_lines_hb:
-    m_init_hb[ln].dv.tied = sagan.tie_template_dv('nHalpha')  # ← Tie to Hα region!
+    m_init_hb[ln].dv.tied = galspec.tie_template_dv('nHalpha')  # ← Tie to Hα region!
 
 # [O III] wing kinematics
-m_init_hb['OIII_4363_w'].dv_c.tied = sagan.tie_MultiGauss_dv_c('OIII_5007_w')
-m_init_hb['OIII_4363_w'].sigma_c.tied = sagan.tie_MultiGauss_sigma_c('OIII_5007_w')
+m_init_hb['OIII_4363_w'].dv_c.tied = galspec.tie_MultiGauss_dv_c('OIII_5007_w')
+m_init_hb['OIII_4363_w'].sigma_c.tied = galspec.tie_MultiGauss_sigma_c('OIII_5007_w')
 ```
 
 ### Stage 2C: He I Region (5400-6100 Å) - Optional
@@ -1354,7 +1405,7 @@ m_init_hb['OIII_4363_w'].sigma_c.tied = sagan.tie_MultiGauss_sigma_c('OIII_5007_
 
 ```python
 # Continuum
-cont_ha = sagan.WindowedPowerLaw1D(
+cont_ha = galspec.WindowedPowerLaw1D(
     amplitude=9.0,
     x_0=6550.,
     alpha=1.5,
@@ -1364,7 +1415,7 @@ cont_ha = sagan.WindowedPowerLaw1D(
 )
 
 # Broad Hα: 3 components (core + 2 winds)
-bha = sagan.Line_MultiGauss(
+bha = galspec.Line_MultiGauss(
     n_components=3,
     amp_c=48.0,          # Core amplitude
     dv_c=-100,           # Core velocity shift (km/s)
@@ -1380,7 +1431,7 @@ bha = sagan.Line_MultiGauss(
 )
 
 # Narrow Hα (using template)
-nha = sagan.Line_template(
+nha = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=50.0,
@@ -1390,14 +1441,14 @@ nha = sagan.Line_template(
 )
 
 # [N II] doublet
-nn2 = sagan.Line_template(
+nn2 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=9.0,
     dv=10,
     wavec=line_wave_dict['NII_6583'],
     name='NII_6583'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=3.0,  # Will be tied to NII_6583
@@ -1407,14 +1458,14 @@ nn2 = sagan.Line_template(
 )
 
 # [S II] doublet
-ns2 = sagan.Line_template(
+ns2 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=10.0,
     dv=10,
     wavec=line_wave_dict['SII_6716'],
     name='SII_6716'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=8.0,  # FREE parameter (not tied)
@@ -1424,14 +1475,14 @@ ns2 = sagan.Line_template(
 )
 
 # [O I] doublet
-no1 = sagan.Line_template(
+no1 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=6.0,
     dv=10,
     wavec=line_wave_dict['OI_6300'],
     name='OI_6300'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=2.0,  # Will be tied to OI_6300
@@ -1441,7 +1492,7 @@ no1 = sagan.Line_template(
 )
 
 # Hα absorption (if BAL)
-aha = sagan.Line_Absorption(
+aha = galspec.Line_Absorption(
     logtau0=2.0,        # Log optical depth
     dv=-160,            # Velocity shift (km/s)
     sigma=40,           # Dispersion (km/s)
@@ -1452,17 +1503,17 @@ aha = sagan.Line_Absorption(
 
 # Combine and convolve
 b_lines = (bha + cont_ha) * aha
-b_lines = sagan.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
+b_lines = galspec.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
 n_lines = nha + nn2 + ns2 + no1
 m_fit_ha = b_lines + n_lines
 
 # Tie narrow line parameters
-m_fit_ha['NII_6548'].amplitude.tied = sagan.tie_template_amplitude('NII_6583', ratio=2.96)
-m_fit_ha['OI_6364'].amplitude.tied = sagan.tie_template_amplitude('OI_6300', ratio=3.0)
+m_fit_ha['NII_6548'].amplitude.tied = galspec.tie_template_amplitude('NII_6583', ratio=2.96)
+m_fit_ha['OI_6364'].amplitude.tied = galspec.tie_template_amplitude('OI_6300', ratio=3.0)
 
 # All narrow lines share same dv
 for ln in ['NII_6583', 'NII_6548', 'SII_6716', 'SII_6731', 'OI_6300', 'OI_6364']:
-    m_fit_ha[ln].dv.tied = sagan.tie_template_dv('nHalpha')
+    m_fit_ha[ln].dv.tied = galspec.tie_template_dv('nHalpha')
 ```
 
 ### Stage 2: Hβ + Hγ Region (4200-5400 Å)
@@ -1477,7 +1528,7 @@ for ln in ['NII_6583', 'NII_6548', 'SII_6716', 'SII_6731', 'OI_6300', 'OI_6364']
 
 ```python
 # Continuum
-cont_hb = sagan.WindowedPowerLaw1D(
+cont_hb = galspec.WindowedPowerLaw1D(
     amplitude=12.0,
     x_0=5100.,
     alpha=1.1,
@@ -1487,7 +1538,7 @@ cont_hb = sagan.WindowedPowerLaw1D(
 )
 
 # Iron template
-iron = sagan.IronTemplate(
+iron = galspec.IronTemplate(
     amplitude=0.8,
     stddev=900/2.3548,  # Will be tied to broad Hα
     z=0.003,            # Small redshift offset
@@ -1495,7 +1546,7 @@ iron = sagan.IronTemplate(
 )
 
 # Broad Hβ: 2 components
-bhb = sagan.Line_MultiGauss(
+bhb = galspec.Line_MultiGauss(
     n_components=2,
     amp_c=12.0,
     dv_c=-100,
@@ -1508,7 +1559,7 @@ bhb = sagan.Line_MultiGauss(
 )
 
 # Broad Hγ: 1 component (simpler than Hβ)
-bhg = sagan.Line_MultiGauss(
+bhg = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=7.0,
     dv_c=-100,
@@ -1518,7 +1569,7 @@ bhg = sagan.Line_MultiGauss(
 )
 
 # Narrow Hβ
-nhb = sagan.Line_template(
+nhb = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=6.0,
@@ -1528,14 +1579,14 @@ nhb = sagan.Line_template(
 )
 
 # [O III] core (narrow)
-no3 = sagan.Line_template(
+no3 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=44.0,
     dv=10,
     wavec=line_wave_dict['OIII_5007'],
     name='OIII_5007'
-) + sagan.Line_template(
+) + galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=15.0,  # Will be tied to OIII_5007
@@ -1545,7 +1596,7 @@ no3 = sagan.Line_template(
 )
 
 # [O III] blue wing: 2 components
-no3_w = sagan.Line_MultiGauss_doublet(
+no3_w = galspec.Line_MultiGauss_doublet(
     n_components=2,
     amp_c0=65.0,        # 5007 amplitude
     amp_c1=22.0,        # 4959 amplitude
@@ -1560,7 +1611,7 @@ no3_w = sagan.Line_MultiGauss_doublet(
 )
 
 # He II 4686 (broad)
-bhe2 = sagan.Line_MultiGauss(
+bhe2 = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=2.0,
     dv_c=-300,
@@ -1569,7 +1620,7 @@ bhe2 = sagan.Line_MultiGauss(
     name='Broad HeII'
 )
 
-nhe2 = sagan.Line_template(
+nhe2 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1579,7 +1630,7 @@ nhe2 = sagan.Line_template(
 )
 
 # [O III] 4363 (narrow + wing)
-no3_4360 = sagan.Line_template(
+no3_4360 = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1588,7 +1639,7 @@ no3_4360 = sagan.Line_template(
     name='OIII_4363'
 )
 
-no3_4360_w = sagan.Line_MultiGauss(
+no3_4360_w = galspec.Line_MultiGauss(
     n_components=2,
     amp_c=6.0,
     dv_c=-70,           # Same as [O III] 5007 wing
@@ -1601,7 +1652,7 @@ no3_4360_w = sagan.Line_MultiGauss(
 )
 
 # Narrow Hγ
-nhg = sagan.Line_template(
+nhg = galspec.Line_template(
     template_velc=velc_temp,
     template_flux=flux_temp,
     amplitude=5.0,
@@ -1611,7 +1662,7 @@ nhg = sagan.Line_template(
 )
 
 # Hβ and Hγ absorption (if BAL)
-ahb = sagan.Line_Absorption(
+ahb = galspec.Line_Absorption(
     logtau0=1.15,       # Will be tied to Hα
     dv=-160,
     sigma=40,
@@ -1620,7 +1671,7 @@ ahb = sagan.Line_Absorption(
     name='Abs. Hbeta'
 )
 
-ahg = sagan.Line_Absorption(
+ahg = galspec.Line_Absorption(
     logtau0=0.7,        # Will be tied to Hα
     dv=-160,
     sigma=40,
@@ -1631,13 +1682,13 @@ ahg = sagan.Line_Absorption(
 
 # Combine and convolve
 b_lines = (bhb + bhg + cont_hb) * ahb * ahg + bhe2
-b_lines = sagan.convolve_lsf(b_lines, wavec=bhb.wavec, resolving_power=resolving_power)
+b_lines = galspec.convolve_lsf(b_lines, wavec=bhb.wavec, resolving_power=resolving_power)
 m_init = b_lines + iron + nhb + nhe2 + no3 + no3_w + nhg + no3_4360 + no3_4360_w + m_fit_ha
 
 # Tie parameters
 # [O III] doublet ratios
-m_init['OIII_4959'].amplitude.tied = sagan.tie_template_amplitude('OIII_5007', ratio=2.98)
-m_init['OIII_4959_w'].amp_c0.tied = sagan.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
+m_init['OIII_4959'].amplitude.tied = galspec.tie_template_amplitude('OIII_5007', ratio=2.98)
+m_init['OIII_4959_w'].amp_c0.tied = galspec.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
 # ... (see Parameter Tying Patterns section below)
 ```
 
@@ -1649,7 +1700,7 @@ m_init['OIII_4959_w'].amp_c0.tied = sagan.tie_MultiGauss_amp_c('OIII_5007_w', ra
 3. Broad He I 5876 (Line_MultiGauss)
 
 ```python
-cont_he1 = sagan.WindowedPowerLaw1D(
+cont_he1 = galspec.WindowedPowerLaw1D(
     amplitude=15.0,
     x_0=5750.,
     alpha=1.0,
@@ -1658,7 +1709,7 @@ cont_he1 = sagan.WindowedPowerLaw1D(
     name='Cont HeI'
 )
 
-bhe1 = sagan.Line_MultiGauss(
+bhe1 = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=5.0,
     dv_c=-100,
@@ -1668,7 +1719,7 @@ bhe1 = sagan.Line_MultiGauss(
 )
 
 # Use the SAME template from Stage 1
-nhe1 = sagan.Line_template(
+nhe1 = galspec.Line_template(
     template_velc=velc_temp,    # ← Same template
     template_flux=flux_temp,    # ← Same template
     amplitude=5.0,
@@ -1680,7 +1731,7 @@ nhe1 = sagan.Line_template(
 m_fit_he1 = cont_he1 + bhe1 + nhe1
 
 # Tie velocity to other narrow lines
-m_fit_he1['nHeI_5876'].dv.tied = sagan.tie_template_dv('nHalpha')
+m_fit_he1['nHeI_5876'].dv.tied = galspec.tie_template_dv('nHalpha')
 ```
 
 ## Component Selection Guidelines
@@ -1690,7 +1741,7 @@ m_fit_he1['nHeI_5876'].dv.tied = sagan.tie_template_dv('nHalpha')
 **For AGN spectra, always use a power-law continuum first:**
 
 ```python
-from sagan.continuum import WindowedPowerLaw1D
+from galspec.continuum import WindowedPowerLaw1D
 
 cont = WindowedPowerLaw1D(
     amplitude=cont_level,    # Continuum level at reference wavelength
@@ -1748,7 +1799,7 @@ This is rare with proper windowing. Only use polynomial if:
 Use template-based fitting for narrow forbidden lines:
 
 ```python
-narrow_line = sagan.Line_template(
+narrow_line = galspec.Line_template(
     template_velc=velc_temp,    # Velocity array (km/s)
     template_flux=flux_temp,    # Normalized flux array
     amplitude=10.0,             # Line amplitude
@@ -1769,7 +1820,7 @@ Multi-component Gaussians for broad permitted lines:
 
 ```python
 # Simple case (Hγ): 1 component
-bhg = sagan.Line_MultiGauss(
+bhg = galspec.Line_MultiGauss(
     n_components=1,
     amp_c=7.0,
     dv_c=-100,
@@ -1779,7 +1830,7 @@ bhg = sagan.Line_MultiGauss(
 )
 
 # Complex case (Hα): 3 components
-bha = sagan.Line_MultiGauss(
+bha = galspec.Line_MultiGauss(
     n_components=3,
     amp_c=48.0,      # Core
     dv_c=-100,
@@ -1810,7 +1861,7 @@ bha = sagan.Line_MultiGauss(
 For BAL troughs:
 
 ```python
-absorption = sagan.Line_Absorption(
+absorption = galspec.Line_Absorption(
     logtau0=2.0,        # Log optical depth at line center
     dv=-160,            # Velocity shift (km/s)
     sigma=40,           # Velocity dispersion (km/s)
@@ -1831,7 +1882,7 @@ absorption = sagan.Line_Absorption(
 For Fe II emission blends:
 
 ```python
-iron = sagan.IronTemplate(
+iron = galspec.IronTemplate(
     amplitude=0.8,              # Template amplitude
     stddev=900/2.3548,          # Velocity dispersion (km/s)
     z=0.003,                    # Redshift offset (small)
@@ -1862,22 +1913,22 @@ narrow_lines = ['nHbeta', 'OIII_5007', 'OIII_4959',
                 'nHgamma', 'OIII_4363', 'nHeII_4686', 'nHeI_5876']
 
 for ln in narrow_lines:
-    model[ln].dv.tied = sagan.tie_template_dv('nHalpha')
+    model[ln].dv.tied = galspec.tie_template_dv('nHalpha')
 ```
 
 ### Doublet Amplitude Ratios
 
-Forbidden line doublets have fixed theoretical ratios:
+Use the following peak ratios for fixed branching pairs. Keep [S II] free.
 
 ```python
 # [O III] 5007/4959 = 2.98 (Storey & Zeippen 2000)
-model['OIII_4959'].amplitude.tied = sagan.tie_template_amplitude('OIII_5007', ratio=2.98)
+model['OIII_4959'].amplitude.tied = galspec.tie_template_amplitude('OIII_5007', ratio=2.98)
 
 # [N II] 6583/6548 = 2.96 (Storey & Zeippen 2000)
-model['NII_6548'].amplitude.tied = sagan.tie_template_amplitude('NII_6583', ratio=2.96)
+model['NII_6548'].amplitude.tied = galspec.tie_template_amplitude('NII_6583', ratio=2.96)
 
 # [O I] 6300/6364 = 3.0 (Storey & Zeippen 2000)
-model['OI_6364'].amplitude.tied = sagan.tie_template_amplitude('OI_6300', ratio=3.0)
+model['OI_6364'].amplitude.tied = galspec.tie_template_amplitude('OI_6300', ratio=3.0)
 
 # [S II] 6716/6731 - NOT tied (physics varies)
 # Leave amplitudes free
@@ -1889,21 +1940,21 @@ For BAL troughs across multiple lines:
 
 ```python
 # Velocity and dispersion tied across all Balmer lines
-model['Abs. Hbeta'].dv.tied = sagan.tie_Absorption_dv('Abs. Halpha')
-model['Abs. Hgamma'].dv.tied = sagan.tie_Absorption_dv('Abs. Halpha')
+model['Abs. Hbeta'].dv.tied = galspec.tie_Absorption_dv('Abs. Halpha')
+model['Abs. Hgamma'].dv.tied = galspec.tie_Absorption_dv('Abs. Halpha')
 
-model['Abs. Hbeta'].sigma.tied = sagan.tie_Absorption_sigma('Abs. Halpha')
-model['Abs. Hgamma'].sigma.tied = sagan.tie_Absorption_sigma('Abs. Halpha')
+model['Abs. Hbeta'].sigma.tied = galspec.tie_Absorption_sigma('Abs. Halpha')
+model['Abs. Hgamma'].sigma.tied = galspec.tie_Absorption_sigma('Abs. Halpha')
 
-model['Abs. Hbeta'].Cf.tied = sagan.tie_Absorption_Cf('Abs. Halpha')
-model['Abs. Hgamma'].Cf.tied = sagan.tie_Absorption_Cf('Abs. Halpha')
+model['Abs. Hbeta'].Cf.tied = galspec.tie_Absorption_Cf('Abs. Halpha')
+model['Abs. Hgamma'].Cf.tied = galspec.tie_Absorption_Cf('Abs. Halpha')
 
 # Optical depth ratios (from theory)
 # τ_Hβ / τ_Hα = 7.13 (Case B recombination)
-model['Abs. Hbeta'].logtau0.tied = sagan.tie_Absorption_logtau0('Abs. Halpha', ratio=7.13)
+model['Abs. Hbeta'].logtau0.tied = galspec.tie_Absorption_logtau0('Abs. Halpha', ratio=7.13)
 
 # τ_Hγ / τ_Hα = 21.18
-model['Abs. Hgamma'].logtau0.tied = sagan.tie_Absorption_logtau0('Abs. Halpha', ratio=21.18)
+model['Abs. Hgamma'].logtau0.tied = galspec.tie_Absorption_logtau0('Abs. Halpha', ratio=21.18)
 ```
 
 ### Broad Line Velocity Tying
@@ -1912,8 +1963,8 @@ Broad lines share similar kinematics:
 
 ```python
 # Core velocity tied across Balmer lines
-model['Broad Hbeta'].dv_c.tied = sagan.tie_MultiGauss_dv_c('Broad Halpha')
-model['Broad Hgamma'].dv_c.tied = sagan.tie_MultiGauss_dv_c('Broad Halpha')
+model['Broad Hbeta'].dv_c.tied = galspec.tie_MultiGauss_dv_c('Broad Halpha')
+model['Broad Hgamma'].dv_c.tied = galspec.tie_MultiGauss_dv_c('Broad Halpha')
 
 # Wind components can vary
 # Typically leave free or tie loosely
@@ -1923,7 +1974,7 @@ model['Broad Hgamma'].dv_c.tied = sagan.tie_MultiGauss_dv_c('Broad Halpha')
 
 ```python
 # Option 1: Tie to broad Hα FWHM
-from sagan.measure_method import line_emission_fwhm
+from galspec.measure_method import line_emission_fwhm
 fwhm_ha = line_emission_fwhm(model, ['Broad Halpha'], wave, line_wave_dict['Halpha'])
 model['Fe II'].stddev = fwhm_ha / 2.3548
 model['Fe II'].stddev.bounds = (fwhm_ha/2.3548/1.5, fwhm_ha/2.3548*1.5)
@@ -1938,16 +1989,16 @@ The blue wing components share parameters:
 
 ```python
 # Tie [O III] 4959 wing to 5007 wing
-model['OIII_4959_w'].amp_c0.tied = sagan.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
-model['OIII_4959_w'].dv_c.tied = sagan.tie_MultiGauss_dv_c('OIII_5007_w')
-model['OIII_4959_w'].sigma_c.tied = sagan.tie_MultiGauss_sigma_c('OIII_5007_w')
-model['OIII_4959_w'].amp_w0.tied = sagan.tie_MultiGauss_amp_w0('OIII_5007_w')
-model['OIII_4959_w'].dv_w0.tied = sagan.tie_MultiGauss_dv_w0('OIII_5007_w')
-model['OIII_4959_w'].sigma_w0.tied = sagan.tie_MultiGauss_sigma_w0('OIII_5007_w')
+model['OIII_4959_w'].amp_c0.tied = galspec.tie_MultiGauss_amp_c('OIII_5007_w', ratio=2.98)
+model['OIII_4959_w'].dv_c.tied = galspec.tie_MultiGauss_dv_c('OIII_5007_w')
+model['OIII_4959_w'].sigma_c.tied = galspec.tie_MultiGauss_sigma_c('OIII_5007_w')
+model['OIII_4959_w'].amp_w0.tied = galspec.tie_MultiGauss_amp_w0('OIII_5007_w')
+model['OIII_4959_w'].dv_w0.tied = galspec.tie_MultiGauss_dv_w0('OIII_5007_w')
+model['OIII_4959_w'].sigma_w0.tied = galspec.tie_MultiGauss_sigma_w0('OIII_5007_w')
 
 # Tie [O III] 4363 wing to 5007 wing
-model['OIII_4363_w'].dv_c.tied = sagan.tie_MultiGauss_dv_c('OIII_5007_w')
-model['OIII_4363_w'].sigma_c.tied = sagan.tie_MultiGauss_sigma_c('OIII_5007_w')
+model['OIII_4363_w'].dv_c.tied = galspec.tie_MultiGauss_dv_c('OIII_5007_w')
+model['OIII_4363_w'].sigma_c.tied = galspec.tie_MultiGauss_sigma_c('OIII_5007_w')
 ```
 
 ## MCMC Fitting Strategy
@@ -1991,7 +2042,7 @@ for name in m_fit.submodel_names:
             setattr(m_fit[name], param, 'fixed')
 
 # Initialize MCMC
-mcmc_balmer = sagan.MCMC_Fit(
+mcmc_balmer = galspec.MCMC_Fit(
     m_fit,
     wave_rest,
     flux_obs,
@@ -2030,7 +2081,7 @@ for name in ['Broad Halpha', 'Broad Hbeta', 'Broad Hgamma',
 # ... (free [O III], [N II], etc.)
 
 # Initialize MCMC
-mcmc_others = sagan.MCMC_Fit(
+mcmc_others = galspec.MCMC_Fit(
     m_fit_balmer,
     wave_rest,
     flux_obs,
@@ -2068,7 +2119,7 @@ m_fit2, _, _ = mcmc_others.get_best_fit()
 Using the broad line width and luminosity:
 
 ```python
-from sagan.measure_method import line_emission_fwhm
+from galspec.measure_method import line_emission_fwhm
 
 # Measure FWHM of broad Hα
 fwhm_ha, w_l, w_r, w_peak = line_emission_fwhm(
@@ -2156,8 +2207,8 @@ Condensed working example from J0925+6409, following the **two-stage strategy**:
 import numpy as np
 import matplotlib.pyplot as plt
 from astropy.modeling import models, fitting
-import sagan
-from sagan.utils import line_wave_dict
+import galspec
+from galspec.utils import line_wave_dict
 from astropy.table import Table
 
 ls_km = 2.99792e5
@@ -2197,9 +2248,9 @@ cont_fit = fitter(cont_s2, wave[s2_region][cont_mask[s2_region]],
 flux_norm = flux[s2_region] / cont_fit(wave[s2_region])
 
 # Build model with Gaussians (NOT Line_template yet!)
-sii_6716 = sagan.Line_Gaussian(amplitude=8.0, dv=0, sigma=100,
+sii_6716 = galspec.Line_Gaussian(amplitude=8.0, dv=0, sigma=100,
                                wavec=line_wave_dict['SII_6716'])
-sii_6731 = sagan.Line_Gaussian(amplitude=6.0, dv=0, sigma=100,
+sii_6731 = galspec.Line_Gaussian(amplitude=6.0, dv=0, sigma=100,
                                wavec=line_wave_dict['SII_6731'])
 model_sii = cont_s2 + sii_6716 + sii_6731
 
@@ -2225,37 +2276,37 @@ print(f"✓ Template saved to: {template_file}")
 # Now use the template for ALL narrow lines
 
 # Hα region model
-cont_ha = sagan.WindowedPowerLaw1D(amplitude=9.0, x_0=6550., alpha=1.5,
+cont_ha = galspec.WindowedPowerLaw1D(amplitude=9.0, x_0=6550., alpha=1.5,
                                    x_min=6100, x_max=7000, name='Cont Ha')
-bha = sagan.Line_MultiGauss(n_components=3, amp_c=48.0, dv_c=-100, sigma_c=400,
+bha = galspec.Line_MultiGauss(n_components=3, amp_c=48.0, dv_c=-100, sigma_c=400,
                             amp_w0=0.15, dv_w0=20, sigma_w0=1400,
                             amp_w1=0.15, dv_w1=800, sigma_w1=200,
                             wavec=line_wave_dict['Halpha'], name='Broad Halpha')
 # Use the SAME template for all narrow lines!
-nha = sagan.Line_template(template_velc=velc_temp, template_flux=flux_temp,
+nha = galspec.Line_template(template_velc=velc_temp, template_flux=flux_temp,
                           amplitude=50.0, dv=10, wavec=line_wave_dict['Halpha'],
                           name='nHalpha')
-nii_6583 = sagan.Line_template(template_velc=velc_temp, template_flux=flux_temp,
+nii_6583 = galspec.Line_template(template_velc=velc_temp, template_flux=flux_temp,
                                amplitude=9.0, dv=10, wavec=line_wave_dict['NII_6583'],
                                name='NII_6583')
-nii_6548 = sagan.Line_template(template_velc=velc_temp, template_flux=flux_temp,
+nii_6548 = galspec.Line_template(template_velc=velc_temp, template_flux=flux_temp,
                                amplitude=3.0, dv=10, wavec=line_wave_dict['NII_6548'],
                                name='NII_6548')
 # ... add other narrow lines [S II], [O I], etc.
 
-aha = sagan.Line_Absorption(logtau0=2.0, dv=-160, sigma=40, Cf=0.4,
+aha = galspec.Line_Absorption(logtau0=2.0, dv=-160, sigma=40, Cf=0.4,
                             wavec=line_wave_dict['Halpha'], name='Abs. Halpha')
 
 # Combine
 b_lines = (bha + cont_ha) * aha
-b_lines = sagan.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
+b_lines = galspec.convolve_lsf(b_lines, wavec=bha.wavec, resolving_power=resolving_power)
 n_lines = nha + nii_6583 + nii_6548
 m_init_ha = b_lines + n_lines
 
 # Tie parameters: all narrow lines share same velocity!
 for ln in ['nHalpha', 'NII_6583', 'NII_6548']:
-    m_init_ha[ln].dv.tied = sagan.tie_template_dv('nHalpha')
-m_init_ha['NII_6548'].amplitude.tied = sagan.tie_template_amplitude('NII_6583', ratio=2.96)
+    m_init_ha[ln].dv.tied = galspec.tie_template_dv('nHalpha')
+m_init_ha['NII_6548'].amplitude.tied = galspec.tie_template_amplitude('NII_6583', ratio=2.96)
 
 # Define fitting window
 weight = np.ones_like(wave)
@@ -2270,7 +2321,7 @@ fitter = fitting.LevMarLSQFitter()
 m_fit = fitter(m_init_ha, wave, flux, weights=weight, maxiter=10000)
 
 # MCMC fit
-mcmc = sagan.MCMC_Fit(m_fit, wave, flux, ferr, nwalkers=200,
+mcmc = galspec.MCMC_Fit(m_fit, wave, flux, ferr, nwalkers=200,
                       nsteps=15000, step_initial=5000)
 mcmc.fit(progress=True)
 mcmc.check_convergence()
@@ -2278,12 +2329,12 @@ mcmc.save_samples(f'{targname}_samples.npz')
 
 # Results
 m_fit_final, _, _ = mcmc.get_best_fit()
-ax, axr = sagan.plot.plot_fit_new(wave, flux, m_fit_final, error=ferr)
+ax, axr = galspec.plot.plot_fit_new(wave, flux, m_fit_final, error=ferr)
 ax.set_xlim(6400, 6700)
 plt.show()
 
 # Measurements
-from sagan.measure_method import line_emission_fwhm
+from galspec.measure_method import line_emission_fwhm
 fwhm_ha, _, _, _ = line_emission_fwhm(m_fit_final, ['Broad Halpha'], wave,
                                        line_wave_dict['Halpha'])
 print(f"Broad Hα FWHM: {fwhm_ha:.1f} km/s")
@@ -2294,11 +2345,11 @@ print(f"Narrow line dv: {m_fit_final['nHalpha'].dv.value:.1f} km/s")
 1. **Stage 1** (lines 24-58): Extract narrow line profile from [S II] or [O III]
 2. **Stage 2** (lines 61+): Use the template for ALL narrow lines
 3. **Tying**: All narrow lines share 1 velocity parameter
-4. **Result**: >60% reduction in free parameters, robust fit
+4. **Check**: Inspect the residuals and verify that a common profile fits the narrow lines.
 
 ## References
 
-- **[Main Fitting Guide](../sagan_spectral_fitting.md)** - General workflow
+- **[Main Fitting Guide](../SKILL.md)** - General workflow
 - **[Narrow Line Template Guide](narrow_line_template.md)** - Template generation details
 - **[Function Reference](../function_reference/)** - Complete API documentation
 - **[Common Issues](../typical_bugs.md)** - Typical bugs and solutions

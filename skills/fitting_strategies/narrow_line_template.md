@@ -2,7 +2,7 @@
 
 **Purpose**: Extract the intrinsic narrow line profile shape from a clean emission line for use in all subsequent narrow line fitting.
 
-**When to use**: Stage 1 of Type 1 AGN fitting, before fitting broad line complexes.
+**When to use**: Only when a clean, resolved narrow profile can be measured and shared. Otherwise use [shared Gaussian kinematics](type1_agn.md#choose-the-line-model).
 
 ---
 
@@ -128,9 +128,9 @@ no3 = Line_template(template_velc=velc_temp, template_flux=flux_temp,
 
 **IMPORTANT**: Follow this priority order when selecting the template source:
 
-1. **[S II] λλ6716,6731 doublet** (PRIMARY CHOICE - Always use if available)
+1. **[S II] λλ6716,6731 doublet** (prefer if clean and representative)
 2. **[O III] λλ4959,5007 doublet** (SECONDARY CHOICE - Use only if [S II] unavailable/weak)
-3. **Fixed-width Gaussian** (FALLBACK - Only if S/N < 20 for both above)
+3. **Shared Gaussian kinematics** if neither profile is reliable
 
 ### ⭐⭐⭐ Option 1: [S II] λλ6716,6731 Doublet (PRIMARY)
 
@@ -142,7 +142,7 @@ no3 = Line_template(template_velc=velc_temp, template_flux=flux_temp,
 - **Clean continuum**: Line-free regions on both sides for robust continuum fitting
 - **Doublet ratio validates fit**: [S II] 6716/6731 flux ratio ~0.5-1.0 (density-sensitive)
 
-**When to use:** ALWAYS, if available with S/N > 20
+**When to use:** If unblended and representative. S/N > 20 is a useful screening heuristic
 
 **Wavelength range (rest frame):** 6700-6745 Å
 
@@ -208,25 +208,12 @@ wave_fit = wave[~mask_wing]
 flux_fit = flux[~mask_wing]
 ```
 
-### Option 3: Fixed-Width Gaussian (FALLBACK - Low S/N)
+### Option 3: No reliable template
 
-**When to use:** S/N < 20 for both [S II] and [O III]
-
-**Approach:** Use instrumental resolution as the width
-
-```python
-# Calculate instrumental LSF width
-ls_km = 299792.458  # Speed of light in km/s
-resolving_power = 2000  # SDSS spectrograph
-lsf_sigma = ls_km / (resolving_power * 2.3548)  # ~64 km/s
-
-# Create fixed-width Gaussian
-velc_temp = np.linspace(-500, 500, 1000)
-flux_temp = np.exp(-0.5 * (velc_temp / lsf_sigma)**2)
-flux_temp = flux_temp / np.max(flux_temp)
-```
-
-**Note:** This is based on instrumental resolution only, not empirical measurement from the spectrum.
+When neither doublet provides a stable profile, skip template generation.
+Fit [one shared narrow velocity and width](type1_agn.md#choose-the-line-model).
+Low S/N alone does not imply an unresolved line. Include instrumental broadening
+once and state whether the fitted width is intrinsic or observed.
 
 ### ❌ NEVER USE: [N II] λλ6548,6583
 
@@ -675,16 +662,7 @@ flux_temp = sii_doublet_fit.gen_template(velc_temp, normalized=True)
 
 ### "S/N too low for [S II]"
 
-**Solution**: Use fixed-width Gaussian based on instrumental resolution
-
-```python
-# For SDSS with R ≈ 2000
-lsf_sigma = ls_km / (2000 * 2.3548)  # ~64 km/s
-
-velc_temp = np.linspace(-500, 500, 1000)
-flux_temp = np.exp(-0.5 * (velc_temp / lsf_sigma)**2)
-flux_temp = flux_temp / np.max(flux_temp)
-```
+Check [O III] for a clean core. If it also fails, use Option 3 above.
 
 ---
 

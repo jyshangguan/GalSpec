@@ -74,7 +74,23 @@ iron_new = galspec.IronTemplate_new(
 
 ## IronTemplate_tied
 
-Iron template with tied convolution kernel.
+**JAX and native TOML.** For Fe II tied to a broad line, use the same
+`n_components` as its `Line_MultiGauss`. Tie `dv_c` and `sigma_c`, then
+`amp_w{i}`, `dv_w{i}`, `sigma_w{i}` for every index from 0 through N−2.
+That gives `2 + 3*(N-1)` ties. Keep `amplitude` independent and fix `z=0`
+on a rest-frame grid. Use the requested anchor consistently. See the
+[three-Gaussian Hβ example](../fitting_strategies/example/blue_balmer.toml).
+
+The JAX implementation combines separately smoothed templates with normalized
+weights proportional to `1, amp_w0, amp_w1, ...`. These parameters are broad-line
+peak ratios. Unequal widths mean these weights differ from integrated line flux
+fractions. Each extra shift is `dv_c + dv_w{i}`. Additional smoothing uses
+`sqrt(max(sigma**2 - sigma_intr**2, 0))`. Check the intrinsic width floor and
+the wavelength support of the loaded template before interpreting the fit.
+
+**Astropy.** Pass a `Line_MultiGauss` object as `kernel` and verify that the
+kernel follows the current fitted values after any model copy. `kernel=None`
+uses the single `stddev` below and does not link Fe II to Hβ.
 
 ```python
 galspec.IronTemplate_tied(

@@ -1,9 +1,9 @@
-# Practical Tips for SAGAN Fitting
+# Practical Tips for GalSpec Fitting
 
 ## 1. Always Check Your Data Quality First
 
 Before starting the fit, check:
-- **S/N of narrow line regions**: If S/N < 20, empirical template will fail
+- **S/N of narrow line regions**: Check the continuum-subtracted line locally for blends and noise
 - **Presence of cosmic rays or bad pixels**: Mask them out
 - **Continuum shape**: Affects initial parameter guesses
 
@@ -11,12 +11,12 @@ Before starting the fit, check:
 # Check S/N before creating template
 cont_level = np.median(flux[cont_mask])
 noise = np.std(flux[cont_mask])
-peak = np.max(flux)
+peak = np.max(flux[line_mask])
 sn_ratio = (peak - cont_level) / noise
 
 if sn_ratio < 20:
-    print("WARNING: S/N too low for empirical template")
-    print("         Use fixed-width Gaussian instead")
+    print("Check whether the narrow profile is stable")
+    print("         If unstable, fit shared narrow kinematics")
 ```
 
 ## 2. Estimate Initial Parameters from Data
@@ -183,7 +183,7 @@ model = cont + broad_conv + narrow_conv
 |-----------|-------------------|-----|
 | **Doublets** ([S II], [N II], [O III]) | `Line_MultiGauss_doublet` | Ties kinematics, prevents degeneracies |
 | **Broad single lines** | `Line_MultiGauss` | Multiple components possible |
-| **Narrow forbidden lines** | `Line_template` | Uses empirical profile |
+| **Narrow singlets** | `Line_Gaussian` or `Line_template` | Shared kinematics or measured profile |
 | **Absorption troughs** | `Line_Absorption` | Physical model for BAL |
 
 **Doublet example**:
@@ -203,33 +203,11 @@ sii_doublet = galspec.Line_MultiGauss_doublet(
 
 ## 6. When Narrow Lines Are Weak
 
-**Problem**: If [S II] or [O III] have S/N < 20, the empirical template approach fails.
-
-**Solution**: Use a fixed-width Gaussian based on instrumental resolution.
-
-```python
-# Calculate instrumental LSF width
-lsf_sigma = ls_km / (resolving_power * 2.3548)
-
-# Create fixed-width Gaussian template
-velc_temp = np.linspace(-500, 500, 1000)  # km/s
-flux_temp = np.exp(-0.5 * (velc_temp / lsf_sigma)**2)
-flux_temp = flux_temp / np.max(flux_temp)
-
-# Use this template for all narrow lines
-nha = galspec.Line_template(
-    template_velc=velc_temp,
-    template_flux=flux_temp,
-    amplitude=...,
-    dv=...,
-    wavec=line_wave_dict['Halpha'],
-    name='nHalpha'
-)
-```
-
-**When to use fixed-width vs empirical template**:
-- **Empirical template**: S/N > 20, clear narrow line detection
-- **Fixed-width Gaussian**: S/N < 20, or narrow lines absent
+If neither [S II] nor [O III] gives a reliable template, use the
+[shared Gaussian model](type1_agn.md#choose-the-line-model). Fit one velocity
+and dispersion for the narrow group. Fixing its width to the instrumental LSF
+requires independent evidence that the lines are unresolved. Check sensitivity
+to the width prior and flag prior-dominated measurements.
 
 ## 6.5 Continuum Modeling for AGN
 

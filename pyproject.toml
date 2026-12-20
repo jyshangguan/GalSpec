@@ -46,6 +46,10 @@ dependencies = [
 jax = [
     "jax>=0.4.20",
 ]
+sps = [
+    "jax>=0.4.20",
+    "ppxf==9.7.0",
+]
 gpu = [
     "jax[cuda12]>=0.4.20",
 ]
@@ -64,4 +68,4 @@ Repository = "https://github.com/jyshangguan/GalSpec"
 packages = ["galspec", "galspec.jax_models", "galspec.pipeline"]
 
 [tool.setuptools.package-data]
-galspec = ["data/*"]
+galspec = ["data/*", "data/sps/README.md"]

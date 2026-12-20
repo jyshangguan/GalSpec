@@ -80,6 +80,7 @@ from .line_profile import (  # noqa: E402
 )
 from .iron_template import IronTemplate, IronTemplate_new, IronTemplate_tied  # noqa: E402
 from .stellar import Multi_StarSpectrum, StarSpectrum  # noqa: E402
+from .stellar_sps import StellarSPS  # noqa: E402
 from .convolution import (  # noqa: E402
     JaxConvolvedModel,
     JaxVariableConvolvedModel,
@@ -107,6 +108,7 @@ MODELS = {
         Line_Absorption_doublet, Line_template, Line_template_doublet,
         Line_Exponential,
         IronTemplate, IronTemplate_tied, StarSpectrum, Multi_StarSpectrum,
+        StellarSPS,
     )
 }
 
@@ -172,6 +174,7 @@ __all__ = [
     # templates / stellar
     "IronTemplate", "IronTemplate_new", "IronTemplate_tied",
     "StarSpectrum", "Multi_StarSpectrum",
+    "StellarSPS",
     # convolution
     "convolve_lsf", "convolve_lsf_var",
     "JaxConvolvedModel", "JaxVariableConvolvedModel",

@@ -31,7 +31,7 @@ import inspect
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, get_args, get_type_hints
 
 import numpy as np
 
@@ -270,13 +270,17 @@ def _build_component(component: ComponentConfig, cls, name: str,
 
     kwargs: Dict[str, Any] = {}
     deferred: Dict[str, Any] = {}          # values that may be expressions
+    constructor_strings = _constructor_strings(cls)
     for key, value in component.values.items():
         if isinstance(value, float):
             kwargs[key] = value
         elif isinstance(value, TokenValue):
             deferred[key] = value
         elif isinstance(value, str):
-            deferred[key] = value
+            if key in constructor_strings:
+                kwargs[key] = value         # an explicit constructor option
+            else:
+                deferred[key] = value
         else:                               # list/dict constructor arguments
             kwargs[key] = value
 
@@ -308,7 +312,7 @@ def _build_component(component: ComponentConfig, cls, name: str,
                     bounds={k: _bounds(v, namespace, f"{label}.bounds.{k}")
                             for k, v in component.bounds.items()},
                     **kwargs)
-    except (TypeError, ValueError, KeyError) as exc:
+    except (TypeError, ValueError, KeyError, FileNotFoundError, ImportError) as exc:
         raise PipelineError(f"{label}: cannot build {cls.model_kind}: {exc}") from None
     parameter_names = set(probe.param_names)
     _require_centre(component, probe, label)
@@ -330,9 +334,34 @@ def _build_component(component: ComponentConfig, cls, name: str,
                     bounds={k: _bounds(v, namespace, f"{label}.bounds.{k}")
                             for k, v in component.bounds.items()},
                     **kwargs)
-    except (TypeError, ValueError, KeyError) as exc:
+    except (TypeError, ValueError, KeyError, FileNotFoundError, ImportError) as exc:
         raise PipelineError(f"{label}: cannot build {cls.model_kind}: {exc}") from None
     return model
+
+
+@lru_cache(maxsize=None)
+def _constructor_strings(cls) -> Tuple[str, ...]:
+    """Explicit constructor options that accept a string.
+
+    Parameter overrides arrive through ``**kwargs`` and may be expressions,
+    so only a name written directly in the constructor's signature is passed
+    during the probe.  Its default is not enough: StellarSPS defaults to XSL
+    even when the configuration names another library.
+    """
+    try:
+        parameters = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):              # pragma: no cover - defensive
+        return ()
+    try:
+        hints = get_type_hints(cls.__init__)
+    except (TypeError, ValueError, NameError):   # pragma: no cover - defensive
+        hints = {}
+    return tuple(
+        key for key, parameter in parameters.items()
+        if key not in ("self", "name", "fixed", "bounds", "template_file")
+        and (isinstance(parameter.default, str)
+             or hints.get(key, parameter.annotation) is str
+             or str in get_args(hints.get(key, parameter.annotation))))
 
 
 @lru_cache(maxsize=None)

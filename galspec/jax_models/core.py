@@ -466,6 +466,11 @@ class JaxCompoundModel(JaxModel):
     astropy equivalent.
     """
 
+    #: Native compounds understand structural convolution wrappers as expression
+    #: nodes (see ``_flatten``/``_eval_node``).  Integration code can use this
+    #: marker to avoid installing the legacy ``ba_lsf`` monkey patches.
+    _supports_nested_convolution = True
+
     def __init__(self, left: JaxModel, op: str, right: JaxModel):
         if op not in ("+", "*"):
             raise ValueError(f"unsupported compound operator {op!r}; use '+' or '*'")
@@ -478,6 +483,30 @@ class JaxCompoundModel(JaxModel):
             raise ValueError("the same model instance appears twice in a compound model; "
                              "use model.copy() for the second occurrence")
 
+        # Validate the whole operation before changing leaf ownership or names.
+        # A leaf may only be adopted from a structure that is itself an operand;
+        # this permits nested compounds/wrappers while refusing to steal a leaf
+        # from an unrelated compound.
+        adoptable = {id(left), id(right)}
+        for operand in (left, right):
+            adoptable.update(id(node) for node in _structural_nodes(operand))
+        for leaf in leaves:
+            owner = leaf._belongs_to
+            if owner is not None and id(owner) not in adoptable:
+                raise ValueError(
+                    f"{type(leaf).__name__} instance is already used by another compound "
+                    "model; use model.copy() to add it to a second compound")
+
+        # Names are also validated before committing the fallback names below.
+        effective_names = [leaf.name or f"{leaf.model_kind}_{i}"
+                           for i, leaf in enumerate(leaves)]
+        seen_names = set()
+        for leaf_name in effective_names:
+            if leaf_name in seen_names:
+                raise ValueError(
+                    f"duplicate submodel name {leaf_name!r}; tie references need unique names")
+            seen_names.add(leaf_name)
+
         self.op = op
         self.left = left
         self.right = right
@@ -488,25 +517,11 @@ class JaxCompoundModel(JaxModel):
         self._leaf_index = {id(leaf): i for i, leaf in enumerate(leaves)}
         self._by_name: Dict[str, JaxModel] = {}
 
-        for i, leaf in enumerate(leaves):
-            owner = leaf._belongs_to
-            # Re-parenting is allowed when the current owner is one of the two
-            # operands (the usual ``a + b + c`` chain); reuse from an unrelated
-            # compound is refused because the parameter suffixes would clash.
-            if owner is not None and owner is not self and owner is not left and owner is not right:
-                raise ValueError(
-                    f"{type(leaf).__name__} instance is already used by another compound "
-                    "model; use model.copy() to add it to a second compound")
-            leaf._belongs_to = self
-
-        # astropy leaves unnamed submodels as 'model_set' style names; keep a
-        # readable fallback and enforce uniqueness for tie lookups.
+        # All checks passed: now commit ownership and fallback names.
         for i, leaf in enumerate(leaves):
             if not leaf.name:
-                leaf.name = f"{leaf.model_kind}_{i}"
-            if leaf.name in self._by_name:
-                raise ValueError(
-                    f"duplicate submodel name {leaf.name!r}; tie references need unique names")
+                leaf.name = effective_names[i]
+            leaf._belongs_to = self
             self._by_name[leaf.name] = leaf
 
     # -- structure -----------------------------------------------------------------
@@ -650,8 +665,7 @@ class JaxCompoundModel(JaxModel):
 
     # -- hooks forwarded to every leaf ----------------------------------------------
     def prepare(self, x) -> None:
-        for leaf in self._leaves:
-            leaf.prepare(x)
+        _prepare_tree(self, x)
 
     def set_prior_limits(self, limits: Mapping[str, Tuple[Optional[float], Optional[float]]]) -> None:
         for leaf in self._leaves:
@@ -697,6 +711,8 @@ class JaxCompoundModel(JaxModel):
             left = self._eval_node(node.left, x, resolver)
             right = self._eval_node(node.right, x, resolver)
             return left + right if node.op == "+" else left * right
+        if _is_structural_wrapper(node):
+            return node._smooth(self._eval_node(node.inner, x, resolver), x)
         if node._belongs_to is not resolver.root:
             raise RuntimeError("evaluating a compound model with leaves owned by another compound")
         params = {n: resolver.get(node._qualified(n)) for n in node._specs}
@@ -720,8 +736,8 @@ class JaxCompoundModel(JaxModel):
 
     def copy(self) -> "JaxCompoundModel":
         """Copy the tree, duplicating leaves (ties/values/bounds preserved)."""
-        left = self.left.copy() if isinstance(self.left, JaxCompoundModel) else self.left.copy()
-        right = self.right.copy() if isinstance(self.right, JaxCompoundModel) else self.right.copy()
+        left = self.left.copy()
+        right = self.right.copy()
         return JaxCompoundModel(left, self.op, right)
 
     def __repr__(self) -> str:
@@ -868,11 +884,50 @@ def _apply_kwargs(specs: Sequence[ParamSpec], kwargs: Mapping[str, Any], owner: 
 
 
 def _flatten(model) -> Iterable[JaxModel]:
+    """Yield the physical leaves of ``model`` in depth-first order.
+
+    Compounds and compound convolution wrappers are structural nodes: their
+    inner leaves are exposed to the outer compound, while a wrapper around a
+    plain leaf remains a single leaf.
+    """
     if isinstance(model, JaxCompoundModel):
-        for leaf in model._leaves:
-            yield leaf
+        yield from model._leaves
+    elif _is_structural_wrapper(model):
+        yield from _flatten(model.inner)
     else:
         yield model
+
+
+def _is_structural_wrapper(model) -> bool:
+    """Whether ``model`` is a convolution wrapper around a compound expression."""
+    return not isinstance(model, JaxCompoundModel) and bool(
+        getattr(model, "_compound_inner", False))
+
+
+def _structural_nodes(model) -> Iterable[JaxModel]:
+    """Yield compound/wrapper nodes reachable inside one operand."""
+    stack = [model]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, JaxCompoundModel):
+            yield node
+            stack.extend((node.left, node.right))
+        elif _is_structural_wrapper(node):
+            yield node
+            stack.append(node.inner)
+
+
+def _prepare_tree(node, x) -> None:
+    """Prepare every expression node once under this tree traversal."""
+    if isinstance(node, JaxCompoundModel):
+        _prepare_tree(node.left, x)
+        _prepare_tree(node.right, x)
+    else:
+        node.prepare(x)
 
 
 def _as_model(model) -> JaxModel:

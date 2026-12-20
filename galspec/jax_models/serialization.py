@@ -350,8 +350,9 @@ def deserialize_jax_model_tree(tree: Mapping[str, Any],
             wrapper._init_wrapper(inner, node.get("name"))
             wrapper._wavec = np.asarray(arrays[node["wavec"]], dtype=float)
             import jax.numpy as jnp
-            wrapper._indices = jnp.asarray(arrays[node["indices"]])
-            wrapper._weights = jnp.asarray(arrays[node["weights"]])
+            # FITS image arrays are big-endian, which JAX does not accept.
+            wrapper._indices = jnp.asarray(np.asarray(arrays[node["indices"]], dtype=np.int32))
+            wrapper._weights = jnp.asarray(np.asarray(arrays[node["weights"]], dtype=np.float64))
             wrapper._needs_interp = False
             if node.get("label"):
                 wrapper.label = node["label"]

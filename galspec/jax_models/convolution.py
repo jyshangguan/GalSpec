@@ -48,14 +48,17 @@ class _WrapperModel(JaxModel):
         self.inner = inner
         self.name = name or getattr(inner, "name", None) or type(inner).__name__
         self._belongs_to = None
-        self._compound_inner = isinstance(inner, JaxCompoundModel)
+        self._compound_inner = isinstance(inner, JaxCompoundModel) or bool(
+            getattr(inner, "_compound_inner", False))
         if self._compound_inner:
             # A compound model keeps its parameters on its leaves, so there is no
             # single value dictionary to share; everything is delegated instead.
+            self._prepared = False
             return
         self._values = inner._values
         self._specs = inner._specs
         self._ties = inner._ties
+        self._priors = inner._priors
         self._provided = frozenset()
         self._prepared = False
 
@@ -91,6 +94,15 @@ class _WrapperModel(JaxModel):
     def qualified_param_names(self):
         return self.inner.qualified_param_names
 
+    # -- compound-style structure ------------------------------------------------
+    # Only a wrapper around a compound expression is structural.  A wrapper
+    # around a leaf remains a single leaf with the delegation above.
+    @property
+    def leaves(self):
+        if not self._compound_inner:
+            raise AttributeError(f"{type(self).__name__!r} has no attribute 'leaves'")
+        return self.inner.leaves
+
     def set_value(self, name: str, value: float) -> None:
         self.inner.set_value(name, value)
 
@@ -107,9 +119,34 @@ class _WrapperModel(JaxModel):
         if hasattr(self.inner, "set_prior_limits"):
             self.inner.set_prior_limits(limits)
 
+    def set_prior(self, name: str, prior) -> None:
+        self.inner.set_prior(name, prior)
+
+    def get_prior(self, name: str):
+        return self.inner.get_prior(name)
+
+    @property
+    def priors(self):
+        return self.inner.priors
+
     def prepare(self, x) -> None:
         self.inner.prepare(x)
         self._prepared = True
+
+    def copy(self):
+        """Copy the wrapper and its inner tree, keeping static kernel state."""
+        import copy as _copy
+
+        new = _copy.copy(self)
+        new.inner = self.inner.copy()
+        new._belongs_to = None
+        if not self._compound_inner:
+            # A leaf wrapper mirrors its inner leaf's mutable state.
+            new._values = new.inner._values
+            new._specs = new.inner._specs
+            new._ties = new.inner._ties
+            new._priors = new.inner._priors
+        return new
 
     def _smooth(self, flux, x):
         """Apply the instrument profile. Base class: identity."""

@@ -46,10 +46,6 @@ dependencies = [
 jax = [
     "jax>=0.4.20",
 ]
-sps = [
-    "jax>=0.4.20",
-    "ppxf==9.7.0",
-]
 gpu = [
     "jax[cuda12]>=0.4.20",
 ]

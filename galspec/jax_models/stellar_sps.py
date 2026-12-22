@@ -1,16 +1,17 @@
-"""JAX stellar-population templates from pPXF's SPS libraries.
+"""JAX stellar-population templates from pPXF-format SPS archives.
 
-The templates are read with :class:`ppxf.sps_util.sps_lib` (pPXF 9.7), at their
-native resolution (``fwhm_gal`` is not supplied).  A model is a linear
+The templates are read directly from the ``.npz`` archives normally distributed
+with pPXF 9.7 (no pPXF installation is required), at their native resolution
+(no additional instrumental broadening is applied).  A model is a linear
 combination of the age/metallicity templates, shifted by ``dv`` and
 Gaussian-broadened by ``sigma``.  Positive ``dv`` reddens the spectrum and
-``sigma`` is the Gaussian dispersion in km/s, both on pPXF's logarithmic
+``sigma`` is the Gaussian dispersion in km/s, both on the native logarithmic
 wavelength grid.
 
 All templates exposed by :attr:`StellarSPS.templates` are used; the model does
 not crop them to the fitted window.  For sampling on the native logarithmic
 lattice (including gapped samples, integer-multiple strides, and a fractional
-grid origin), the response is the pPXF Gaussian FFT response sampled in the
+grid origin), the response is the Gaussian FFT response sampled in the
 coordinate frame of ``x``.  Other spacings use linear interpolation of the
 broadened native-grid templates.  The FFT length is
 ``2**ceil(log2(max(n_template, n_x)))``.  The native template FFT is computed
@@ -28,6 +29,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..constants import ls_km
+from ..stellar_continuum import log_rebin
 from .core import JaxModel, ParamSpec
 
 __all__ = ["StellarSPS"]
@@ -58,7 +60,7 @@ def _range_pair(value, name: str) -> Optional[Tuple[float, float]]:
 
 
 class StellarSPS(JaxModel):
-    """Linear combination of pPXF SPS templates with Gaussian kinematics.
+    """Linear combination of SPS templates with Gaussian kinematics.
 
     Parameters
     ----------
@@ -66,13 +68,13 @@ class StellarSPS(JaxModel):
         SPS library: ``'xsl'``, ``'emiles'`` (also ``'e-miles'``), ``'fsps'`` or
         ``'galaxev'``.
     velscale : float, optional
-        Logarithmic velocity spacing in km/s passed to pPXF.  The logarithmic
-        pixel spacing is ``velscale / 299792.458``.
+        Logarithmic velocity spacing in km/s of the template grid.  The
+        logarithmic pixel spacing is ``velscale / 299792.458``.
     data_dir : path-like, optional
         Directory containing ``spectra_<library>_9.0.npz``, or a direct path to
         an ``.npz`` archive.  The default is ``galspec/data/sps``.
     age_range, metal_range : (min, max), optional
-        Inclusive selection passed to pPXF; ages are in Gyr and metallicities in
+        Inclusive template selection; ages are in Gyr and metallicities in
         [M/H].
     name, fixed, bounds:
         Standard :class:`galspec.jax_models.JaxModel` arguments.
@@ -84,9 +86,9 @@ class StellarSPS(JaxModel):
     Attributes
     ----------
     templates : ndarray of shape (n_wave, T)
-        pPXF's template matrix, with wavelength along rows and templates along
-        columns (age axis first, then metallicity).  It is normalized by pPXF's
-        default single scalar.
+        The template matrix, with wavelength along rows and templates along
+        columns (age axis first, then metallicity).  It is divided by the
+        median of its positive rebinned samples before any age/metal selection.
     template_wave : ndarray of shape (n_wave,)
         Rest-frame logarithmic template wavelengths in Angstroms.
     age_grid, metal_grid : ndarray of shape (n_ages, n_metals)
@@ -94,7 +96,7 @@ class StellarSPS(JaxModel):
     ages, metals : ndarray
         One-dimensional selected axes.
     norm : ndarray of shape (n_ages, n_metals)
-        pPXF's per-template normalization factors (``sps.flux``).
+        Per-template normalization factors (the replicated scalar factor).
     fwhm : ndarray of shape (n_wave,)
         Native template FWHM in Angstroms, interpolated from the archive onto
         :attr:`template_wave` for use in an external LSF calculation.
@@ -144,51 +146,86 @@ class StellarSPS(JaxModel):
         self.age_range = age_range
         self.metal_range = metal_range
 
-        # Lazy optional dependency: importing jax_models must not import pPXF.
-        try:
-            from ppxf.sps_util import sps_lib
-        except ImportError as exc:  # pragma: no cover - environment dependent
-            raise ImportError(
-                "StellarSPS requires pPXF 9.7 with ppxf.sps_util; install it with "
-                "`python -m pip install 'ppxf==9.7.0'`"
-            ) from exc
-
         filename = self._resolve_filename()
-        # Do not pass fwhm_gal: templates stay at their native resolution.
-        sps = sps_lib(
-            str(filename), velscale, age_range=age_range, metal_range=metal_range
-        )
+        required = ("templates", "masses", "ages", "metals", "lam", "fwhm")
+        with np.load(filename) as archive:
+            missing = [key for key in required if key not in archive.files]
+            if missing:
+                raise ValueError(
+                    f"SPS archive {filename} is missing required fields: {missing}"
+                )
+            try:
+                native = np.asarray(archive["templates"], dtype=float)
+                masses = np.asarray(archive["masses"], dtype=float)
+                ages = np.asarray(archive["ages"], dtype=float)
+                metals = np.asarray(archive["metals"], dtype=float)
+                lam_archive = np.asarray(archive["lam"], dtype=float)
+                fwhm_archive = np.asarray(archive["fwhm"], dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"SPS archive {filename} contains non-numeric template fields"
+                ) from exc
 
-        native = np.asarray(sps.templates, dtype=float)
         if native.ndim != 3 or native.shape[0] < 2:
             raise ValueError(
                 "expected a (n_wave, n_ages, n_metals) SPS template array"
             )
-        n_wave, n_ages, n_metals = (int(v) for v in native.shape)
-        if n_ages * n_metals == 0:
-            raise ValueError("the selected age_range/metal_range contains no templates")
+        n_native, n_ages, n_metals = (int(v) for v in native.shape)
+        if lam_archive.shape != (n_native,) or fwhm_archive.shape != (n_native,):
+            raise ValueError("archive lam and fwhm must match the template wavelength axis")
+        if (not np.all(np.isfinite(lam_archive)) or not np.all(np.diff(lam_archive) > 0)
+                or 1.5*lam_archive[0] <= 0.5*lam_archive[1]):
+            raise ValueError("archive wavelengths and bin edges must be finite, positive and increasing")
+        if not np.all(np.isfinite(fwhm_archive)) or np.any(fwhm_archive < 0):
+            raise ValueError("archive fwhm must be finite and nonnegative")
+        if ages.ndim != 1 or metals.ndim != 1 or not (ages.size and metals.size):
+            raise ValueError("archive ages and metals must be non-empty 1-D arrays")
+        if (
+            masses.shape != (n_ages, n_metals)
+            or ages.size != n_ages
+            or metals.size != n_metals
+        ):
+            raise ValueError(
+                "archive ages, metals and masses must match the template population axes"
+            )
 
-        wave = np.asarray(sps.lam_temp, dtype=float)
-        if wave.shape != (n_wave,) or not np.all(np.diff(wave) > 0):
-            raise ValueError("pPXF returned an invalid template wavelength grid")
+        # Rebin at native resolution. The scalar normalization is the median of
+        # the positive rebinned samples over all ages and metallicities, before
+        # any age/metal selection.
+        templates, ln_lam_temp = log_rebin(lam_archive, native, velscale=velscale)
+        wave = np.exp(ln_lam_temp)
+        n_wave = int(templates.shape[0])
+        if n_wave < 2 or not np.all(np.diff(wave) > 0):
+            raise ValueError("log_rebin returned an invalid template wavelength grid")
+        positive = templates[templates > 0]
+        if not positive.size or not np.all(np.isfinite(templates)):
+            raise ValueError("rebinned templates must be finite and contain positive flux")
+        scale = np.median(positive)
+        del native, positive
+        templates /= scale
+
+        if age_range is not None:
+            keep = (age_range[0] <= ages) & (ages <= age_range[1])
+            templates = templates[:, keep, :]
+            ages = ages[keep]
+        if metal_range is not None:
+            keep = (metal_range[0] <= metals) & (metals <= metal_range[1])
+            templates = templates[:, :, keep]
+            metals = metals[keep]
+        if not (ages.size and metals.size):
+            raise ValueError("the selected age_range/metal_range contains no templates")
 
         self._n_wave = n_wave
         self.template_wave = wave
-        self.templates = native.reshape(n_wave, -1)
+        self.templates = templates.reshape(n_wave, -1)
         self.n_templates = int(self.templates.shape[1])
-        self.age_grid = np.asarray(sps.age_grid, dtype=float)
-        self.metal_grid = np.asarray(sps.metal_grid, dtype=float)
-        self.ages = np.unique(self.age_grid)
-        self.metals = np.unique(self.metal_grid)
-        self.norm = np.asarray(sps.flux, dtype=float)
+        self.age_grid, self.metal_grid = np.meshgrid(ages, metals, indexing="ij")
+        self.ages = ages
+        self.metals = metals
+        self.norm = np.full((ages.size, metals.size), scale)
 
         # Native instrumental resolution, for an external variable-LSF wrapper.
         # The archive stores it on the unbinned grid; expose it on lam_temp.
-        with np.load(filename) as archive:
-            lam_archive = np.asarray(archive["lam"], dtype=float)
-            fwhm_archive = np.asarray(archive["fwhm"], dtype=float)
-        if fwhm_archive.shape != lam_archive.shape:
-            raise ValueError("archive fwhm must match the lam array")
         self.fwhm = np.interp(wave, lam_archive, fwhm_archive)
 
         self._wave = jnp.asarray(wave)

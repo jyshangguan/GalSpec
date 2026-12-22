@@ -108,17 +108,16 @@ def log_rebin(lam, spec, velscale, oversample=1, flux=False):
         dlam = np.diff(borders)
 
     ln_lim = np.log(lim)
-    c = 299792.458                          # Speed of light in km/s
+    dv = ls_km * np.diff(ln_lim).item()       # Total span in velocity
 
     if velscale is None:
         m = int(n*oversample)               # Number of output elements
-        velscale = c*np.diff(ln_lim)/m      # Only for output (eq. 8 of Cappellari 2017, MNRAS)
-        velscale = velscale.item()          # Make velscale a scalar
+        velscale = dv/m
     else:
-        ln_scale = velscale/c
-        m = int(np.diff(ln_lim)[0]/ln_scale)   # Number of output pixels
+        # Match pPXF's operation order before truncation at integer boundaries.
+        m = int(dv/np.asarray(velscale).item())
 
-    newBorders = np.exp(ln_lim[0] + velscale/c*np.arange(m + 1))
+    newBorders = np.exp(ln_lim[0] + velscale/ls_km*np.arange(m + 1))
 
     if lam.size == 2:
         k = ((newBorders - lim[0])/dlam).clip(0, n-1).astype(int)

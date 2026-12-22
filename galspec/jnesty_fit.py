@@ -186,15 +186,22 @@ def _jnesty_context_supported() -> bool:
     return _CONTEXT_SUPPORT
 
 
-def _loglikelihood_fn(model):
+def _loglikelihood_fn(model, selection=None):
     """The Gaussian likelihood with the data as explicit arguments (no literals).
 
     This is :meth:`JNesty_Fit._log_likelihood_jnp` with ``(x, flux, err,
     log_norm)`` lifted into the signature.  Same operations, same numbers; the
     difference is that the traced program no longer contains this spectrum.
+
+    When ``selection`` is given, ``x`` is the full wavelength grid on which the
+    model (and any LSF) is evaluated, while ``flux``/``err``/``log_norm`` already
+    describe the selected likelihood pixels.  The selection is only applied to
+    the model output, so convolution still sees the complete grid.
     """
     def loglikelihood(theta, x, flux, err, log_norm):
         model_flux = model.flux(x, theta)
+        if selection is not None:
+            model_flux = model_flux[selection]
         residual = (flux - model_flux) / err
         value = -0.5 * jnp.sum(residual ** 2 + log_norm)
         return jnp.where(jnp.all(jnp.isfinite(model_flux)), value, -jnp.inf)
@@ -284,16 +291,36 @@ class JNesty_Fit:
 
     Parameters
     ----------
+    model : galspec.jax_models.JaxModel
+        A JAX leaf or compound model evaluated by the sampler.
+    wave_use, flux_use, ferr : array-like
+        Matching wavelength, flux and one-sigma error arrays. Without ``mask``,
+        invalid rows are removed before model preparation. With ``mask``, pass
+        the full grid so models with wavelength-dependent LSFs can be evaluated
+        before pixels are selected.
     share_compilation : bool
         Pass the spectrum to the compiled likelihood as an *argument* instead of
         closing over it, and reuse the compiled program across fits built from
         the same model structure (see :func:`clear_shared_compilation_cache`).
-        Off by default, which keeps the pre-existing behaviour exactly.  Turning
-        it on is what makes fitting a large sample affordable: the first fit
-        compiles as before, every later fit of the same structure reuses the
-        compiled kernel instead of paying ~0.5-1 s of XLA per spectrum.  Results
-        agree with the default path to floating-point rounding (~1e-15 relative,
-        far below the sampler's own run-to-run scatter).
+        Off by default, which keeps the pre-existing behaviour exactly. Turning
+        it on makes repeated fits of the same structure reuse their compiled kernel.
+    mask : array-like of bool, optional
+        Select the pixels that enter the likelihood from the supplied data
+        grid.  Supplying this explicitly changes how gaps are handled: the
+        supplied ``wave_use``, ``flux_use`` and ``ferr`` arrays are the *full*
+        grid, all supplied wavelengths must be finite, and the model and its
+        LSF are evaluated on that full grid before the selected model pixels
+        are compared with the selected data.  The selection is intersected
+        with finite flux/error and positive errors, so invalid pixels outside
+        the mask are ignored.  The public ``wave_use``/``flux_use``/``ferr``
+        attributes remain the selected data for plotting and reporting, while
+        ``wave_eval`` holds the full evaluation grid.  With ``mask=None``
+        (the default) the legacy behaviour is unchanged: invalid rows are
+        removed before model preparation and evaluation.
+    bounds_dict, default_bounds, nlive, bound, device, queue_size, batch_size,
+    rwalk_K, rwalk_step_scale, max_ellipsoids, memory_frac, min_eff, min_ncall,
+    custom_priors, verbose : optional
+        Nested-sampler and prior settings listed in the constructor signature.
     """
 
     #: identical prior rules as the CPU fitter
@@ -306,7 +333,8 @@ class JNesty_Fit:
                  rwalk_step_scale: Optional[float] = None, max_ellipsoids: int = 20,
                  memory_frac: float = 0.9, min_eff: float = 10.0,
                  min_ncall: Optional[int] = None, custom_priors: Optional[Mapping] = None,
-                 verbose: bool = False, share_compilation: bool = False):
+                 verbose: bool = False, share_compilation: bool = False,
+                 mask=None):
         if jax is None or jnp is None:
             raise ImportError("JNesty_Fit requires jax; install it with `pip install jax`")
         if jnesty is None:
@@ -328,16 +356,45 @@ class JNesty_Fit:
         error = np.asarray(ferr, dtype=float)
         if wave.shape != flux.shape or wave.shape != error.shape:
             raise ValueError("wave_use, flux_use, and ferr must have the same shape")
-        valid = np.isfinite(wave) & np.isfinite(flux) & np.isfinite(error) & (error > 0)
-        if not np.any(valid):
-            raise ValueError("no valid data remain after filtering")
-        if not np.all(valid):
-            warnings.warn(f"Ignoring {valid.size - valid.sum()} invalid data samples")
+        data_valid = (np.isfinite(flux) & np.isfinite(error) & (error > 0)
+                      & np.isfinite(wave))
+        self._exact_mask = mask is not None
+        if self._exact_mask:
+            selection = np.asarray(mask)
+            if selection.ndim != 1 or wave.ndim != 1 or selection.shape != wave.shape:
+                raise ValueError(
+                    "mask must be a one-dimensional array with the same shape "
+                    "as wave_use")
+            selection = selection.astype(bool, copy=False)
+            if not np.all(np.isfinite(wave)):
+                raise ValueError(
+                    "an explicit likelihood mask requires all supplied wavelengths "
+                    "to be finite")
+            ignored = selection & ~data_valid
+            if np.any(ignored):
+                warnings.warn(
+                    f"Ignoring {int(ignored.sum())} invalid data samples selected "
+                    "by mask")
+            valid = selection & data_valid
+            if not np.any(valid):
+                raise ValueError("no valid data remain after filtering")
+        else:
+            valid = data_valid
+            if not np.any(valid):
+                raise ValueError("no valid data remain after filtering")
+            if not np.all(valid):
+                warnings.warn(
+                    f"Ignoring {valid.size - valid.sum()} invalid data samples")
 
         self.model = model
         self.wave_use = wave[valid]
         self.flux_use = flux[valid]
         self.ferr = error[valid]
+        # With an explicit mask, model/LSF preparation and evaluation stay on
+        # the full supplied grid; only the likelihood is restricted to `valid`.
+        # Without a mask this is the legacy pre-filtered grid.
+        self.wave_eval = wave if self._exact_mask else self.wave_use
+        self._likelihood_mask = valid if self._exact_mask else None
         self.nlive = int(nlive)
         self.bound = bound
         self.n_iterations = None
@@ -385,11 +442,13 @@ class JNesty_Fit:
         self.model.set_prior_limits(_limits_by_base_name(self.param_bounds, self.param_names))
 
         # -- data preparation (static shapes for jit) ------------------------------
-        self.model.prepare(self.wave_use)
-        self._x = jnp.asarray(self.wave_use)
+        self.model.prepare(self.wave_eval)
+        self._x = jnp.asarray(self.wave_eval)
         self._flux = jnp.asarray(self.flux_use)
         self._err = jnp.asarray(self.ferr)
         self._log_norm = jnp.log(2.0 * jnp.pi * self._err ** 2)
+        self._select_jnp = (jnp.asarray(self._likelihood_mask)
+                            if self._exact_mask else None)
 
         self._build_prior_spec()
         #: ``share_compilation=True`` compiles the likelihood and the prior
@@ -404,7 +463,7 @@ class JNesty_Fit:
         self._batch_jax = None
         self._prior_shared = False
         if self.share_compilation:
-            self._shared_loglike_fn = _loglikelihood_fn(self.model)
+            self._shared_loglike_fn = _loglikelihood_fn(self.model, self._select_jnp)
             self._shared_prior_fn = _prior_transform_fn(self._prior)
             self._loglike_args = (self._x, self._flux, self._err, self._log_norm)
             self._prior_args = tuple(jnp.asarray(a) for a in self._prior.transform_arrays())
@@ -570,6 +629,8 @@ class JNesty_Fit:
 
     def _log_likelihood_jnp(self, theta):
         model_flux = self.model.flux(self._x, theta)
+        if self._select_jnp is not None:
+            model_flux = model_flux[self._select_jnp]
         residual = (self._flux - model_flux) / self._err
         value = -0.5 * jnp.sum(residual ** 2 + self._log_norm)
         return jnp.where(jnp.all(jnp.isfinite(model_flux)), value, -jnp.inf)

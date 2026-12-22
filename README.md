@@ -153,6 +153,14 @@ python example/fit_iras07546_jax_tied.py      # broad kinematics released, soft-
 python example/fit_iras07546_jax_toggle.py    # how many broad components?
 ```
 
+For a pPXF-format stellar-population continuum example, see
+`example/fit_sdss0006_stellar_sps.py`. It fits the SDSS J0006-0920 continuum
+with the native `StellarSPS` JAX model, a power law, the SDSS variable LSF and
+JNesty nested sampling. The SPS archives are in pPXF's `.npz` format, but pPXF
+itself is not imported at runtime. Download `spectra_xsl_9.0.npz` into
+`galspec/data/sps` (or pass `--sps-dir`) and inspect the setup first with
+`python example/fit_sdss0006_stellar_sps.py --dry-run`.
+
 The example fits **4200-6800 A** of IRAS 07546+3928 (rest frame,
 56 956 pixels, H-gamma to [S II]) in one go: a power-law continuum plus an Fe II
 template, H-alpha/H-beta/H-gamma each modelled **twice** (a narrow `Line_template`

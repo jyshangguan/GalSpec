@@ -35,7 +35,7 @@ except ImportError:
     corner = None
 
 __all__ = ['package_path', 'splitter', 'line_wave_dict', 'line_label_dict',
-           'wave_to_velocity', 'velocity_to_wave', 'down_spectres',
+           'wave_to_velocity', 'velocity_to_wave', 'vac_to_air', 'down_spectres',
            'ReadSpectrum', 'calculate_bic', 'detect_noise_mask']
 
 
@@ -177,6 +177,19 @@ def velocity_to_wave(velocity, wave0):
         Wavelength.
     '''
     return (velocity / ls_km + 1 )* wave0
+
+
+def vac_to_air(wave_vac):
+    """Convert vacuum wavelengths in Å to standard-air wavelengths in Å.
+
+    Accepts a scalar or array-like input. This is the optical/near-infrared
+    standard-air refractive index from equation (1) of Ciddor (1996),
+    https://doi.org/10.1364/AO.35.001566. It converts wavelengths, not fluxes.
+    """
+    wave_vac = np.asarray(wave_vac, dtype=float)
+    wn2 = (1e4 / wave_vac)**2  # squared wavenumber in inverse microns
+    n_air = 1 + 0.05792105 / (238.0185 - wn2) + 0.00167917 / (57.362 - wn2)
+    return wave_vac / n_air
 
 
 def calculate_bic(model, wave, flux, error=None):

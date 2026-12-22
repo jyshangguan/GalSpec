@@ -49,6 +49,20 @@ from astropy.io import fits
 __all__ = ["save_jnesty_fit_to_fits", "load_jnesty_fit_from_fits"]
 
 
+def _model_parameter(model, name: str):
+    """Parameter handle for a leaf, compound or convolved JAX model."""
+    getitem = getattr(model, "__getitem__", None)
+    if getitem is not None:
+        try:
+            return getitem(name)
+        except KeyError:
+            pass
+    inner = getattr(model, "inner", None)
+    if inner is not None:
+        return _model_parameter(inner, name)
+    return getattr(model, name)
+
+
 def _results_mapping(results) -> Dict[str, Any]:
     """JNesty results as a plain dict (it may be a mapping or an object)."""
     if results is None:
@@ -182,6 +196,20 @@ def save_jnesty_fit_to_fits(jnesty_fit, filename, thin: int = 1,
             value = getattr(jnesty_fit, "error", None)
         if value is not None:
             hdul.append(fits.ImageHDU(np.asarray(value, dtype=float), name=name))
+    # An explicit likelihood mask may evaluate the model on a larger grid than
+    # the selected WAVE_USE pixels (e.g. over continuum gaps).  Persist that
+    # full grid and the effective likelihood selection so a loaded model can be
+    # prepared on the grid the fit actually used.  Legacy files omit both.
+    if getattr(jnesty_fit, "_exact_mask", False):
+        wave_eval = getattr(jnesty_fit, "wave_eval", None)
+        if wave_eval is not None:
+            hdul.append(fits.ImageHDU(np.asarray(wave_eval, dtype=float),
+                                      name="WAVE_EVAL"))
+        likelihood_mask = getattr(jnesty_fit, "_likelihood_mask", None)
+        if likelihood_mask is not None:
+            hdul.append(fits.ImageHDU(
+                np.asarray(likelihood_mask, dtype=np.uint8),
+                name="LIKELIHOOD_MASK"))
 
     initial = getattr(jnesty_fit, "_initial", None)
     if initial:
@@ -290,7 +318,7 @@ def save_jnesty_fit_to_fits(jnesty_fit, filename, thin: int = 1,
     model = jnesty_fit.model
     rows_names, rows_values, rows_fixed, rows_lo, rows_hi, rows_tied = [], [], [], [], [], []
     for name in model.param_names:
-        param = getattr(model, name)
+        param = _model_parameter(model, name)
         rows_names.append(name)
         rows_values.append(float(param.value))
         rows_fixed.append(bool(param.fixed))
@@ -335,8 +363,10 @@ def load_jnesty_fit_from_fits(filename, wave: Optional[np.ndarray] = None):
         The FITS file.
     wave : sequence, optional
         Override the stored wavelength grid.  The model is prepared on the stored
-        grid by default; pass this only if you know the model was built for a
-        different one.
+        grid by default.  An override must have the stored evaluation grid's
+        shape.  A file with an explicit likelihood mask only accepts its stored
+        grid, because that mask is positional and cannot be carried to another
+        grid.
 
     Returns
     -------
@@ -374,9 +404,31 @@ def load_jnesty_fit_from_fits(filename, wave: Optional[np.ndarray] = None):
             print(f"Note: samples were saved with thinning factor {data['thin']}")
 
         for key, name in (("wave_use", "WAVE_USE"), ("flux_use", "FLUX_USE"),
-                          ("ferr", "FERR")):
+                          ("ferr", "FERR"), ("wave_eval", "WAVE_EVAL")):
             if name in hdul:
                 data[key] = np.asarray(hdul[name].data, dtype=float)
+        if "LIKELIHOOD_MASK" in hdul:
+            data["_likelihood_mask"] = np.asarray(
+                hdul["LIKELIHOOD_MASK"].data, dtype=bool)
+        else:
+            data["_likelihood_mask"] = None
+        data["_exact_mask"] = "WAVE_EVAL" in hdul
+
+        if data["_exact_mask"]:
+            mask = data["_likelihood_mask"]
+            grid = data.get("wave_eval")
+            wave_use = data.get("wave_use")
+            if mask is None or grid is None or mask.shape != grid.shape:
+                raise ValueError(
+                    f"{filename}: WAVE_EVAL and LIKELIHOOD_MASK must have the "
+                    "same one-dimensional shape")
+            if wave_use is None or wave_use.shape != (int(mask.sum()),):
+                raise ValueError(
+                    f"{filename}: WAVE_USE does not match the stored likelihood mask")
+            if not np.array_equal(wave_use, grid[mask]):
+                raise ValueError(
+                    f"{filename}: WAVE_USE is inconsistent with WAVE_EVAL and "
+                    "LIKELIHOOD_MASK")
 
         results: Dict[str, Any] = {}
         for key, name in (("samples", "SAMPLES"), ("samples_u", "SAMPLES_U"),
@@ -441,7 +493,27 @@ def load_jnesty_fit_from_fits(filename, wave: Optional[np.ndarray] = None):
     if tree is None:
         raise ValueError(f"{filename} has no MODEL_STR extension; is it a JNesty file?")
 
-    wave_grid = np.asarray(wave, dtype=float) if wave is not None else data.get("wave_use")
+    stored_grid = data.get("wave_eval", data.get("wave_use"))
+    if wave is not None:
+        wave_grid = np.asarray(wave, dtype=float)
+        if (wave_grid.ndim != 1 or wave_grid.size == 0
+                or not np.all(np.isfinite(wave_grid))):
+            raise ValueError("wave override must be a non-empty finite 1-D array")
+        if stored_grid is None or wave_grid.shape != np.shape(stored_grid):
+            raise ValueError(
+                "wave override must have the same shape as the stored evaluation "
+                "grid, so the stored data and any likelihood mask still align")
+        if data["_exact_mask"]:
+            if not np.array_equal(wave_grid, np.asarray(stored_grid, dtype=float)):
+                raise ValueError(
+                    "an explicit likelihood mask belongs to the stored evaluation "
+                    "grid; loading with a different wave override would leave a "
+                    "stale mask")
+            data["wave_use"] = wave_grid[data["_likelihood_mask"]]
+        else:
+            data["wave_use"] = wave_grid
+    else:
+        wave_grid = stored_grid
     model = deserialize_jax_model_tree(tree, arrays, wave=wave_grid)
 
     from .jax_models.serialization import translate_parameter_name
@@ -475,6 +547,8 @@ def load_jnesty_fit_from_fits(filename, wave: Optional[np.ndarray] = None):
         if key == "thin":
             continue
         setattr(fit, key, value)
+    if wave_grid is not None:
+        fit.wave_eval = np.asarray(wave_grid, dtype=float)
     fit.custom_priors = {}
     fit.bounds_dict = {}
     fit.default_bounds = dict(getattr(JNesty_Fit, "DEFAULT_BOUNDS", {}))
@@ -504,6 +578,26 @@ def load_jnesty_fit_from_fits(filename, wave: Optional[np.ndarray] = None):
     fit.model_priors = fit._collect_model_priors()
     fit.custom_priors = dict(fit.model_priors)
     fit._build_prior_spec()
+
+    # Constructor-built runtime state is not in the file.  Rebuild it on the
+    # grid and selection the model was loaded for, so likelihood and prior
+    # evaluation work exactly as they do on a freshly constructed fit.
+    if (getattr(fit, "wave_eval", None) is not None
+            and getattr(fit, "flux_use", None) is not None
+            and getattr(fit, "ferr", None) is not None):
+        import jax
+        import jax.numpy as jnp
+
+        fit._x = jnp.asarray(fit.wave_eval)
+        fit._flux = jnp.asarray(fit.flux_use)
+        fit._err = jnp.asarray(fit.ferr)
+        fit._log_norm = jnp.log(2.0 * jnp.pi * fit._err ** 2)
+        fit._select_jnp = (jnp.asarray(fit._likelihood_mask)
+                           if fit._exact_mask else None)
+        fit._loglike_jax = jax.jit(fit._log_likelihood_jnp)
+        fit._batch_jax = None
+        fit._prior_jax = jax.jit(fit._prior.transform)
+        fit._prior_shared = False
 
     if unrestored:
         warnings.warn(

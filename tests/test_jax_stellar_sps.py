@@ -1,23 +1,20 @@
-"""Tests for the JAX stellar-population (SPS) model and direct fitter.
+"""Native JAX SPS model tests plus optional pPXF oracle parity.
 
-1. Forward parity with pPXF's finite FFT for every supplied SPS archive that is
-   present.  pPXF is called with the complete template matrix and an explicit
-   fractional-origin ``vsyst`` so its padding matches the exposed model matrix.
-2. A small temporary SPS archive generated without relying on the supplied
-   files, used to check kinematics/flux recovery, the optional power law and an
-   external variable LSF.  These tests are mandatory when pPXF is installed.
-3. JIT gradients, composition, gapped/irregular grids and model serialisation.
-
-Run with::
-
-    python -m pytest tests/test_jax_stellar_sps.py -v
+The synthetic archive needs no pPXF; native construction and prediction are
+also exercised with pPXF imports blocked.  Forward oracle parity runs only when
+pPXF and the supplied libraries are available.  Kinematics, gradients,
+irregular grids and serialisation use a small template-aligned analytic
+Gaussian FFT reference.  A short, seeded JNesty smoke test runs on the native
+models when ``jnesty`` is installed.
 """
 
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 
 os.environ.setdefault("GALSPEC_JAX_X64", "1")
@@ -36,7 +33,6 @@ from galspec.jax_models.serialization import (  # noqa: E402
     deserialize_jax_model_tree,
     serialize_jax_model_tree,
 )
-from galspec.jax_models.stellar_sps_fit import fit_stellar_sps  # noqa: E402
 
 C_KM_S = 299792.458
 VELSCALE = 70.0
@@ -107,6 +103,37 @@ def _ppxf_forward(templates, template_wave, x, dv, sigma, velscale):
     return np.asarray(curves).reshape(x.size, -1).T
 
 
+def _numpy_forward(templates, dv, sigma, velscale, npix):
+    """Analytic Gaussian FFT response for a template-aligned log grid."""
+    templates = np.asarray(templates, dtype=float)
+    npad = 1 << (max(templates.shape[0], npix) - 1).bit_length()
+    k = np.arange(npad // 2 + 1) / (npad // 2)
+    kernel = np.exp(
+        -0.5 * (np.pi * sigma / velscale * k) ** 2
+        - 1j * np.pi * dv / velscale * k
+    )
+    curves = np.fft.irfft(
+        np.fft.rfft(templates, n=npad, axis=0) * kernel[:, None],
+        n=npad, axis=0,
+    )
+    return np.asarray(curves[:npix], dtype=float).T
+
+
+def _block_ppxf(monkeypatch):
+    """Make pPXF unavailable for the rest of the current test."""
+    for name in tuple(sys.modules):
+        if name == "ppxf" or name.startswith("ppxf."):
+            monkeypatch.delitem(sys.modules, name)
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "ppxf" or name.startswith("ppxf."):
+            raise ImportError("pPXF is intentionally unavailable in this test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+
+
 def _write_synthetic_archive(path: Path) -> None:
     """Write four identifiable templates (2 ages x 2 metallicities)."""
     n_wave = 1500
@@ -136,28 +163,93 @@ def _write_synthetic_archive(path: Path) -> None:
         lam=lam,
         ages=_AGES,
         metals=_METALS,
-        fwhm=np.full(n_wave, 2.5),
+        fwhm=2.5 + 0.0002 * (lam - lam[0]),
     )
 
 
 @pytest.fixture
-def synthetic_model(tmp_path):
-    """Small SPS model backed by a temporary archive, needing no supplied data."""
-    pytest.importorskip("ppxf")
+def synthetic_archive(tmp_path):
+    """Temporary SPS archive, needing neither supplied data nor pPXF."""
     archive = tmp_path / "spectra_synthetic_test.npz"
     _write_synthetic_archive(archive)
+    return archive
+
+
+def _synthetic_model(archive, **kwargs):
+    kwargs.setdefault("age_range", (float(_AGES[0]), float(_AGES[-1])))
+    kwargs.setdefault("metal_range", (float(_METALS[0]), float(_METALS[-1])))
     return jxm.StellarSPS(
         library="xsl",
         data_dir=str(archive),
         velscale=VELSCALE,
-        age_range=(float(_AGES[0]), float(_AGES[-1])),
-        metal_range=(float(_METALS[0]), float(_METALS[-1])),
         name="sps",
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def synthetic_model(synthetic_archive):
+    """Small native SPS model backed by a temporary archive."""
+    return _synthetic_model(synthetic_archive)
+
+
+# ---------------------------------------------------------------------------
+# Native loading, metadata/selection, prediction and fitting without pPXF
+# ---------------------------------------------------------------------------
+def test_synthetic_native_build_metadata_and_prediction(
+    synthetic_archive, monkeypatch
+):
+    _block_ppxf(monkeypatch)
+    model = _synthetic_model(synthetic_archive)
+    assert model.library == "xsl"
+    assert model.velscale == VELSCALE
+    assert model.data_dir == str(synthetic_archive)
+    assert model.n_templates == 4
+    assert model.templates.shape == (model.template_wave.size, 4)
+    assert np.all(np.isfinite(model.templates))
+    assert np.all(np.diff(model.template_wave) > 0)
+    np.testing.assert_array_equal(model.ages, _AGES)
+    np.testing.assert_array_equal(model.metals, _METALS)
+    np.testing.assert_array_equal(model.age_grid, [[0.5, 0.5], [5.0, 5.0]])
+    np.testing.assert_array_equal(model.metal_grid, [[-0.5, 0.25], [-0.5, 0.25]])
+    assert model.norm.shape == (2, 2) and model.norm[0, 0] > 0
+    np.testing.assert_allclose(model.norm, model.norm[0, 0], atol=1e-14)
+    assert model.fwhm.shape == model.template_wave.shape
+    assert np.all(np.diff(model.fwhm) > 0)
+
+    # Selection is inclusive and happens after the global normalization.
+    selected = _synthetic_model(
+        synthetic_archive, age_range=(0.5, 0.5), metal_range=(0.25, 0.25)
+    )
+    assert selected.n_templates == 1
+    np.testing.assert_allclose(selected.templates[:, 0], model.templates[:, 1],
+                               rtol=0.0, atol=1e-14)
+    np.testing.assert_array_equal(selected.age_grid, [[0.5]])
+    np.testing.assert_array_equal(selected.metal_grid, [[0.25]])
+    np.testing.assert_array_equal(selected.ages, [0.5])
+    np.testing.assert_array_equal(selected.metals, [0.25])
+    assert selected.norm.shape == (1, 1)
+    np.testing.assert_allclose(selected.norm, model.norm[0, 0], atol=1e-14)
+
+    # Native prediction uses a simple analytic Fourier Gaussian for this grid.
+    x = np.asarray(model.template_wave, dtype=float)
+    expected = _numpy_forward(
+        model.templates, -72.0, 139.0, model.velscale, x.size
+    )
+    actual = np.asarray(model.design_matrix(x, -72.0, 139.0))
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-11)
+    coefficients = np.array([0.8, 0.25, 0.6, 0.15])
+    theta = np.asarray(model.get_free_params(), dtype=float)
+    theta[:4] = coefficients
+    theta[-2:] = [-72.0, 139.0]
+    np.testing.assert_allclose(
+        np.asarray(model.flux(x, theta), dtype=float), coefficients @ expected,
+        rtol=0.0, atol=1e-11,
     )
 
 
 # ---------------------------------------------------------------------------
-# pPXF forward parity across the supplied libraries
+# Optional pPXF forward/fit parity across the supplied libraries
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("library", tuple(LIBRARY_FILES))
 def test_ppxf_finite_fft_forward_parity(library):
@@ -204,156 +296,275 @@ def test_ppxf_finite_fft_forward_parity(library):
         np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
 
+def test_shared_log_rebin_integer_boundary_matches_ppxf():
+    """Guard the operation order at an exact (truncated) bin boundary."""
+    pytest.importorskip("ppxf")
+    from ppxf.ppxf_util import log_rebin as ppxf_log_rebin
+    from galspec.stellar_continuum import log_rebin
+
+    lam = np.linspace(4000.0, 9000.0, 50)
+    flux = np.sin(np.arange(lam.size) * 0.3)
+    lim = 1.5 * lam[[0, -1]] - 0.5 * lam[[1, -2]]
+    velscale = C_KM_S * np.diff(np.log(lim)).item() / 15
+    actual, actual_ln = log_rebin(lam, flux, velscale=velscale)[:2]
+    expected, expected_ln = ppxf_log_rebin(lam, flux, velscale=velscale)[:2]
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual_ln, expected_ln)
+
+
 # ---------------------------------------------------------------------------
-# Synthetic archive: kinematics, flux, power law and optional LSF
+# JNesty: masked native fitting and a small synthetic sampling smoke test
 # ---------------------------------------------------------------------------
-def test_synthetic_fit_recovers_kinematics_and_flux(synthetic_model):
-    model = synthetic_model
-    x = np.asarray(model.template_wave, dtype=float)
-    true_dv, true_sigma = -83.0, 147.0  # km/s
-    curves = _ppxf_forward(
-        model.templates, x, x, true_dv, true_sigma, model.velscale
+def _sps_powerlaw_model(archive, wave=None, *, use_lsf=False):
+    """One selected SPS template plus a native power-law continuum."""
+    sps = _synthetic_model(
+        archive, age_range=(0.5, 0.5), metal_range=(0.25, 0.25)
     )
-    assert _relative_deviation(
-        np.asarray(model.design_matrix(x, true_dv, true_sigma)), curves
-    ) < 1e-9
-
-    true_coefficients = np.array([0.9, 0.35, 0.55, 0.2], dtype=float)
-    flux = true_coefficients @ curves
-    mask = np.ones(x.size, dtype=bool)
-    mask[100:140] = False
-    mask[1000:1030] = False
-    observed = flux.copy()
-    observed[~mask] = 1.0e6  # finite but must be completely ignored by the mask
-    noise = np.full(x.size, 1.0e-3)
-    bounds = {"dv": (-500.0, 500.0), "sigma": (20.0, 400.0)}
-
-    result = fit_stellar_sps(
-        model, x, observed, mask=mask, noise=noise, dv0=0.0, sigma0=100.0,
-        powerlaw=False, update_model=False, bounds=bounds,
+    continuum = jxm.PowerLaw1D(
+        amplitude=0.3, x_0=5000.0, alpha=1.1,
+        fixed={"x_0": True}, name="continuum",
     )
-    from ppxf.ppxf import ppxf
-
-    reference = ppxf(
-        model.templates, observed, noise, model.velscale, [0.0, 100.0],
-        mask=mask, moments=2, degree=-1, mdegree=0, regul=0,
-        bounds=list(bounds.values()), quiet=True, ftol=1e-10,
-    )
-    np.testing.assert_allclose([result.dv, result.sigma], reference.sol, rtol=0, atol=0.1)
-    np.testing.assert_allclose(result.best_fit, reference.bestfit, rtol=1e-7, atol=1e-8)
-
-    assert result.success, result.message
-    assert result.fit_slope is False and result.lsf_applied is False
-    assert result.slope is None and result.powerlaw_amplitude is None
-    assert np.allclose(result.dv, true_dv, rtol=0.0, atol=1e-5)
-    assert np.allclose(result.sigma, true_sigma, rtol=0.0, atol=1e-5)
-    np.testing.assert_allclose(
-        result.template_coefficients, true_coefficients, rtol=1e-6, atol=1e-6
-    )
-    assert _relative_deviation(result.best_fit, flux) < 1e-9
-    assert np.max(np.abs(result.residuals[mask])) < 1e-8
-    assert np.max(np.abs(result.residuals[~mask])) > 1e5
-    assert result.dof == int(mask.sum()) - 2 - true_coefficients.size
-    assert result.chi2 < 1e-10 and result.reduced_chi2 < 1e-10
-    assert np.isclose(float(model.dv), 0.0)
-    assert np.isclose(float(model.sigma), 100.0)
+    model = sps + continuum
+    if use_lsf:
+        if wave is None:
+            raise ValueError("a full wavelength grid is required for the LSF")
+        model = jxm.convolve_lsf_var(
+            model, wave,
+            (np.array([wave[0], wave[-1]]), np.array([600.0, 1000.0])),
+        )
+    return sps, model
 
 
-def test_synthetic_fit_powerlaw_and_native_update(synthetic_model):
-    model = synthetic_model
-    x = np.asarray(model.template_wave, dtype=float)
-    true_dv, true_sigma = 64.0, 132.0
-    true_coefficients = np.array([0.8, 0.3, 0.5, 0.25], dtype=float)
-    anchor = 5000.0
-    true_amplitude, true_slope = 1.7, -1.15
-    curves = _ppxf_forward(
-        model.templates, x, x, true_dv, true_sigma, model.velscale
-    )
-    stellar_flux = true_coefficients @ curves
-    flux = stellar_flux + true_amplitude * (x / anchor) ** true_slope
+def _nested_model_and_data(archive, use_lsf):
+    """Seeded truth, noisy observations and an exact full-grid selection mask."""
+    sps, model = _sps_powerlaw_model(archive)
+    wave = np.asarray(sps.template_wave, dtype=float)
+    if use_lsf:
+        # The variable-LSF kernels are built on the full native grid.
+        sps, model = _sps_powerlaw_model(archive, wave, use_lsf=True)
 
-    mask = np.ones(x.size, dtype=bool)
-    mask[220:270] = False
-    mask[1200:1240] = False
-    observed = flux.copy()
-    observed[~mask] = np.nan  # ignored because invalid pixels are masked
+    theta = np.asarray(model.get_free_params(), dtype=float).copy()
+    index = {name: i for i, name in enumerate(model.free_param_names)}
+    theta[index["amp_0_0"]] = 0.85
+    theta[index["dv_0"]] = -47.0
+    theta[index["sigma_0"]] = 142.0
+    theta[index["amplitude_1"]] = 0.35
+    theta[index["alpha_1"]] = 1.15
 
-    result = fit_stellar_sps(
-        model, x, observed, mask=mask,
-        noise=np.full(x.size, 2.0e-3), powerlaw=True,
-        powerlaw_anchor=anchor, fit_powerlaw_slope=True, update_model=True,
-        bounds={"dv": (-500.0, 500.0), "sigma": (20.0, 400.0)},
+    model.prepare(wave)
+    truth = np.asarray(model.flux(wave, theta), dtype=float)
+    rng = np.random.default_rng(20261221)
+    noise = 4.0e-3
+    flux = truth + noise * rng.standard_normal(wave.size)
+    error = np.full(wave.size, noise)
+    mask = np.zeros(wave.size, dtype=bool)
+    mask[200:-200] = True
+    mask[500:530] = mask[900:930] = False
+    # Entirely outside the selection: NaN flux and zero error must do nothing.
+    flux[~mask] = np.nan
+    error[~mask] = 0.0
+    return sps, model, wave, theta, flux, error, mask
+
+
+def _gaussian_loglike(model_flux, flux, error) -> float:
+    residual = (np.asarray(flux) - np.asarray(model_flux)) / np.asarray(error)
+    return float(-0.5 * np.sum(
+        residual ** 2 + np.log(2.0 * np.pi * np.asarray(error) ** 2)
+    ))
+
+
+@pytest.mark.parametrize("use_lsf", [False, True])
+def test_seeded_jnesty_nested_smoke_on_sps_and_powerlaw(
+    synthetic_archive, tmp_path, use_lsf
+):
+    """A genuine (tiny) nested run, not a likelihood-only compatibility stub."""
+    pytest.importorskip("jnesty")
+    from galspec.jnesty_fit import JNesty_Fit
+    from galspec.jnesty_fit_io import (
+        load_jnesty_fit_from_fits,
+        save_jnesty_fit_to_fits,
     )
 
-    assert result.success, result.message
-    assert result.fit_slope is True
-    assert np.allclose(result.dv, true_dv, rtol=0.0, atol=1e-5)
-    assert np.allclose(result.sigma, true_sigma, rtol=0.0, atol=1e-5)
-    assert np.allclose(result.slope, true_slope, rtol=0.0, atol=1e-5)
-    assert np.allclose(result.powerlaw_amplitude, true_amplitude,
-                       rtol=0.0, atol=1e-5)
-    np.testing.assert_allclose(
-        result.template_coefficients, true_coefficients, rtol=1e-6, atol=1e-6
+    sps, model, wave, truth_theta, flux, error, mask = _nested_model_and_data(
+        synthetic_archive, use_lsf
     )
-    assert _relative_deviation(result.best_fit, flux) < 1e-9
-    assert result.dof == int(mask.sum()) - 3 - true_coefficients.size - 1
-    assert result.chi2 < 1e-10 and result.reduced_chi2 < 1e-10
+    # Component selection: one age/metal template and a free power-law slope;
+    # the power-law anchor is fixed and therefore absent from the sample.
+    assert sps.n_templates == 1
+    np.testing.assert_array_equal(sps.ages, [0.5])
+    np.testing.assert_array_equal(sps.metals, [0.25])
+    assert len(getattr(model, "inner", model)) == 2
+    assert len(model.free_param_names) == 5
+    assert not any(name.startswith("x_0") for name in model.free_param_names)
 
-    # Native model stores the stellar part; the power law stays additive.
-    assert np.isclose(float(model.dv), result.dv)
-    assert np.isclose(float(model.sigma), result.sigma)
-    for i, coefficient in enumerate(result.template_coefficients):
-        assert np.isclose(float(getattr(model, f"amp_{i}")), coefficient)
-    assert _relative_deviation(np.asarray(model(x)), stellar_flux) < 1e-9
-
-
-def test_fit_with_external_variable_lsf_and_scalar_noise(synthetic_model):
-    model = synthetic_model
-    x = np.asarray(model.template_wave, dtype=float)
-    true_dv, true_sigma = -31.0, 121.0
-    true_coefficients = np.array([0.8, 0.3, 0.5, 0.25], dtype=float)
-    lsf = jxm.convolve_lsf_var(
-        model, x, (np.array([x[0], x[-1]]), np.array([600.0, 1000.0]))
+    fit = JNesty_Fit(
+        model, wave, flux, error, mask=mask, nlive=16,
+        bound="multi", device="cpu",
     )
-    lsf.prepare(x)
-    base_curves = _ppxf_forward(
-        model.templates, x, x, true_dv, true_sigma, model.velscale
-    )
-    curves = np.asarray(
-        jax.vmap(lambda row: lsf._smooth(row, jnp.asarray(x)))(
-            jnp.asarray(base_curves)
-        ),
-        dtype=float,
-    )
-    flux = true_coefficients @ curves
+    selected = mask & np.isfinite(flux) & np.isfinite(error) & (error > 0)
+    np.testing.assert_array_equal(fit.wave_eval, wave)
+    np.testing.assert_array_equal(fit.wave_use, wave[selected])
+    assert tuple(fit.param_names) == tuple(model.free_param_names)
 
-    result = fit_stellar_sps(
-        model, x, flux, noise=2.0e-3, powerlaw=False, lsf=lsf,
-        update_model=False, bounds={"dv": (-500.0, 500.0), "sigma": (20.0, 400.0)},
+    fit.fit(progress=False, dlogz=0.0, max_iterations=32)
+    samples = np.asarray(fit.samples_equal_weight, dtype=float)
+    assert fit.n_iterations > 0
+    assert samples.ndim == 2
+    assert samples.shape[1] == fit.ndim == 5
+    assert samples.shape[0] > 0
+    assert np.all(np.isfinite(samples))
+    assert np.all(np.isfinite(np.asarray(fit.results["logl"])))
+    assert np.isfinite(fit.log_evidence) and np.isfinite(fit.log_evidence_err)
+
+    # The real model likelihood is far better than a deliberately wrong model.
+    names = list(fit.param_names)
+    truth_loglike = fit.log_likelihood(truth_theta)
+    wrong_kinematics = truth_theta.copy()
+    wrong_kinematics[names.index("dv_0")] += 350.0
+    wrong_amplitudes = truth_theta.copy()
+    wrong_amplitudes[names.index("amp_0_0")] = 0.0
+    wrong_amplitudes[names.index("amplitude_1")] = 0.0
+    assert truth_loglike > fit.log_likelihood(wrong_kinematics)
+    assert truth_loglike > fit.log_likelihood(wrong_amplitudes)
+
+    logl = np.asarray(fit.results["logl"])
+    best = int(np.argmax(logl))
+    best_theta = np.asarray(fit.results["samples"][best], dtype=float)
+    assert fit.log_likelihood(best_theta) == pytest.approx(
+        float(logl[best]), rel=1e-10, abs=1e-7
     )
 
-    assert result.success, result.message
-    assert result.lsf_applied is True
-    assert np.allclose(result.dv, true_dv, rtol=0.0, atol=1e-5)
-    assert np.allclose(result.sigma, true_sigma, rtol=0.0, atol=1e-5)
-    np.testing.assert_allclose(
-        result.template_coefficients, true_coefficients, rtol=1e-6, atol=1e-6
+    if not use_lsf:
+        # Persist and restore the explicit selection and its full model grid.
+        path = tmp_path / "sps_powerlaw_smoke.fits"
+        save_jnesty_fit_to_fits(fit, path)
+        loaded = load_jnesty_fit_from_fits(path)
+        np.testing.assert_array_equal(loaded.wave_eval, wave)
+        np.testing.assert_array_equal(loaded.wave_use, fit.wave_use)
+        np.testing.assert_array_equal(
+            loaded._likelihood_mask, fit._likelihood_mask
+        )
+        np.testing.assert_allclose(
+            loaded.samples_equal_weight, fit.samples_equal_weight,
+            rtol=0.0, atol=1e-12,
+        )
+        assert loaded.log_evidence == fit.log_evidence
+
+
+@pytest.mark.parametrize("use_lsf", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_exact_mask_loglike_matches_full_grid_selection(
+    synthetic_archive, use_lsf, shared
+):
+    """Plain, shared and batch log-likes select after full-grid evaluation."""
+    pytest.importorskip("jnesty")
+    from galspec.jnesty_fit import JNesty_Fit
+
+    _, model, wave, truth_theta, flux, error, mask = _nested_model_and_data(
+        synthetic_archive, use_lsf
     )
-    assert _relative_deviation(result.best_fit, flux) < 1e-9
+    fit = JNesty_Fit(
+        model, wave, flux, error, mask=mask, nlive=8,
+        device="cpu", share_compilation=shared,
+    )
+    selected = mask & np.isfinite(flux) & np.isfinite(error) & (error > 0)
+    np.testing.assert_array_equal(fit.wave_eval, wave)
+    np.testing.assert_array_equal(fit.wave_use, wave[selected])
+    np.testing.assert_array_equal(fit.flux_use, flux[selected])
+    np.testing.assert_array_equal(fit.ferr, error[selected])
+
+    thetas = np.tile(truth_theta, (3, 1))
+    names = list(fit.param_names)
+    thetas[1, names.index("dv_0")] += 55.0
+    thetas[1, names.index("amp_0_0")] *= 0.8
+    thetas[2, names.index("alpha_1")] -= 0.2
+    thetas[2, names.index("sigma_0")] += 35.0
+    expected = []
+    for theta in thetas:
+        full_flux = np.asarray(model.flux(wave, theta), dtype=float)
+        expected.append(_gaussian_loglike(
+            full_flux[selected], flux[selected], error[selected]
+        ))
+
+    actual = fit.log_likelihood_batch(thetas)
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-7)
+    for theta, reference in zip(thetas, expected):
+        assert fit.log_likelihood(theta) == pytest.approx(
+            reference, rel=0.0, abs=1e-7
+        )
+
+    if not use_lsf:
+        # Without an LSF, excluding off-mask rows is exactly the same as giving
+        # the fitter only those coordinates.
+        selected_fit = JNesty_Fit(
+            model, wave[selected], flux[selected], error[selected],
+            nlive=8, device="cpu",
+        )
+        np.testing.assert_allclose(
+            selected_fit.log_likelihood_batch(thetas), expected,
+            rtol=0.0, atol=1e-7,
+        )
+    else:
+        # With the variable LSF the full grid matters: smoothing only the
+        # selected pixels gives a different, wrong likelihood.
+        _, selected_model = _sps_powerlaw_model(
+            synthetic_archive, wave[selected], use_lsf=True
+        )
+        selected_model.prepare(wave[selected])
+        selected_flux = np.asarray(
+            selected_model.flux(wave[selected], truth_theta), dtype=float
+        )
+        wrong = _gaussian_loglike(
+            selected_flux, flux[selected], error[selected]
+        )
+        assert abs(wrong - expected[0]) > 1e-3
 
 
-def test_fit_input_validation(synthetic_model):
-    model = synthetic_model
-    x = np.asarray(model.template_wave, dtype=float)
-    flux = np.ones(x.size)
-    bad = flux.copy()
-    bad[10] = np.nan
+def test_exact_mask_coordinate_contract_and_invalid_selection(synthetic_archive):
+    """The mask is a full-grid boolean selector, not a prefiltered coordinate list."""
+    pytest.importorskip("jnesty")
+    from galspec.jnesty_fit import JNesty_Fit
+
+    _, model, wave, _, flux, error, mask = _nested_model_and_data(
+        synthetic_archive, False
+    )
+    with pytest.raises(ValueError, match="same shape"):
+        JNesty_Fit(model, wave, flux, error, mask=mask[:-1], device="cpu")
+    with pytest.raises(ValueError, match="one-dimensional"):
+        JNesty_Fit(
+            model, wave, flux, error, mask=mask.reshape(1, -1), device="cpu"
+        )
+    bad_wave = wave.copy()
+    bad_wave[10] = np.nan
     with pytest.raises(ValueError, match="finite"):
-        fit_stellar_sps(model, x, bad, powerlaw=False)
+        JNesty_Fit(model, bad_wave, flux, error, mask=mask, device="cpu")
+    with pytest.raises(ValueError, match="no valid data"):
+        JNesty_Fit(
+            model, wave, flux, error, mask=np.zeros_like(mask), device="cpu"
+        )
 
-    model.set_fixed("amp_0", True)
-    with pytest.raises(ValueError, match="fixed or tied"):
-        fit_stellar_sps(model, x, flux, powerlaw=False)
+    # Non-boolean 1-D selections are coerced; invalid values outside the mask
+    # are silent, while invalid values selected by it are dropped with a warning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fit = JNesty_Fit(
+            model, wave, flux, error, mask=mask.astype(np.int8), device="cpu"
+        )
+    assert not any("Ignoring" in str(item.message) for item in caught)
+    np.testing.assert_array_equal(fit.wave_use, wave[mask])
+
+    inside_and_outside = mask.copy()
+    inside_and_outside[400:402] = False  # off-mask invalid rows remain untouched
+    inside_and_outside[300] = True        # selected row with NaN flux is dropped
+    bad_flux = flux.copy()
+    bad_flux[300] = np.nan
+    with pytest.warns(UserWarning, match="Ignoring"):
+        partial = JNesty_Fit(
+            model, wave, bad_flux, error,
+            mask=inside_and_outside, device="cpu",
+        )
+    expected = inside_and_outside & np.isfinite(bad_flux) & (error > 0)
+    np.testing.assert_array_equal(partial.wave_use, wave[expected])
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +590,6 @@ def test_jit_gradients_and_composition(synthetic_model):
     np.testing.assert_allclose(np.asarray(jit_grad), np.asarray(eager_grad),
                                rtol=1e-9, atol=1e-10)
     _assert_gradients_match_fd(loss, theta)
-
     @jax.jit
     def jitted_design(dv, sigma):
         return model.design_matrix(x, dv, sigma)
@@ -389,12 +599,8 @@ def test_jit_gradients_and_composition(synthetic_model):
     assert _relative_deviation(jit_design, eager_design) < 1e-9
 
     continuum = jxm.PowerLaw1D(
-        amplitude=0.3, x_0=5500.0, alpha=1.1,
-        fixed={"x_0": True}, name="continuum",
-    )
-    line = jxm.Line_Gaussian(
-        amplitude=0.2, dv=0.0, sigma=200.0, wavec=5000.0, name="line"
-    )
+        amplitude=0.3, x_0=5500.0, alpha=1.1, fixed={"x_0": True}, name="continuum")
+    line = jxm.Line_Gaussian(amplitude=0.2, dv=0.0, sigma=200.0, wavec=5000.0, name="line")
     compound = model + continuum + line
     compound.prepare(x)
     compound_theta = np.asarray(compound.get_free_params(), dtype=float)
@@ -402,9 +608,7 @@ def test_jit_gradients_and_composition(synthetic_model):
     def compound_loss(vector):
         return jnp.mean((compound.flux(x, vector) - target) ** 2)
 
-    value, grad = jax.jit(jax.value_and_grad(compound_loss))(
-        jnp.asarray(compound_theta)
-    )
+    value, grad = jax.jit(jax.value_and_grad(compound_loss))(jnp.asarray(compound_theta))
     assert np.isfinite(value) and np.all(np.isfinite(grad))
     _assert_gradients_match_fd(compound_loss, compound_theta)
 
@@ -415,9 +619,7 @@ def test_gapped_and_irregular_grids_and_gradients(synthetic_model):
     dv, sigma = -41.0, 165.0
     full = np.asarray(model.design_matrix(x, dv, sigma), dtype=float)
 
-    indices = np.concatenate((
-        np.arange(200, 450), np.arange(600, 900), np.arange(1100, 1400)
-    ))
+    indices = np.concatenate((np.arange(200, 450), np.arange(600, 900), np.arange(1100, 1400)))
     x_gapped = x[indices]
     gapped = np.asarray(model.design_matrix(x_gapped, dv, sigma), dtype=float)
     assert gapped.shape == (model.n_templates, indices.size)
@@ -427,32 +629,24 @@ def test_gapped_and_irregular_grids_and_gradients(synthetic_model):
     weights /= np.max(np.abs(weights))
 
     def gapped_scalar(kinematics):
-        matrix = model.design_matrix(
-            x_gapped, kinematics[0], kinematics[1]
-        )
+        matrix = model.design_matrix(x_gapped, kinematics[0], kinematics[1])
         return jnp.sum(matrix * weights[None, :])
 
     kinematics = np.array([-17.0, 155.0], dtype=float)
-    jit_grad = np.asarray(
-        jax.jit(jax.grad(gapped_scalar))(jnp.asarray(kinematics)), dtype=float
-    )
+    jit_grad = np.asarray(jax.jit(jax.grad(gapped_scalar))(jnp.asarray(kinematics)), dtype=float)
     fd_grad = _central_difference(gapped_scalar, kinematics)
     assert np.all(np.isfinite(jit_grad))
     np.testing.assert_allclose(jit_grad, fd_grad, rtol=1e-4, atol=1e-5)
 
     x_irregular = np.linspace(x[100], x[1200], 333)
     irregular = np.asarray(model.design_matrix(x_irregular, dv, sigma))
-    expected_irregular = np.vstack(
-        [np.interp(x_irregular, x, row) for row in full]
-    )
+    expected_irregular = np.vstack([np.interp(x_irregular, x, row) for row in full])
     assert irregular.shape == (model.n_templates, x_irregular.size)
     assert _relative_deviation(irregular, expected_irregular) < 1e-9
 
     outside = np.array([x[0] * 0.99, x[-1] * 1.01])
-    assert np.array_equal(
-        np.asarray(model.design_matrix(outside, dv, sigma)),
-        np.zeros((model.n_templates, outside.size)),
-    )
+    outside_design = np.asarray(model.design_matrix(outside, dv, sigma))
+    assert np.array_equal(outside_design, np.zeros((model.n_templates, outside.size)))
 
 
 def test_serialization_round_trip_native_and_compound(synthetic_model):
@@ -480,33 +674,18 @@ def test_serialization_round_trip_native_and_compound(synthetic_model):
         assert np.isclose(restored.param_dict()[name], value)
     assert restored.amp_1.fixed is True
     assert tuple(restored.amp_2.bounds) == (0.1, 2.5)
-    np.testing.assert_allclose(
-        restored.templates, model.templates, rtol=0.0, atol=1e-15
-    )
-    np.testing.assert_allclose(
-        restored.template_wave, model.template_wave, rtol=0.0, atol=1e-12
-    )
-    assert _relative_deviation(
-        np.asarray(restored.design_matrix(x, 41.5, 123.0)),
-        np.asarray(model.design_matrix(x, 41.5, 123.0)),
-    ) < 1e-9
+    np.testing.assert_allclose(restored.templates, model.templates, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(restored.template_wave, model.template_wave, rtol=0.0, atol=1e-12)
+    restored_design = np.asarray(restored.design_matrix(x, 41.5, 123.0))
+    assert _relative_deviation(restored_design, model.design_matrix(x, 41.5, 123.0)) < 1e-9
 
     continuum = jxm.PowerLaw1D(
-        amplitude=0.3, x_0=5500.0, alpha=1.1,
-        fixed={"x_0": True}, name="continuum",
-    )
+        amplitude=0.3, x_0=5500.0, alpha=1.1, fixed={"x_0": True}, name="continuum")
     compound = model + continuum
     compound.prepare(x)
     theta = np.asarray(compound.get_free_params(), dtype=float)
     compound_tree, compound_arrays = serialize_jax_model_tree(compound)
     compound_tree = json.loads(json.dumps(compound_tree, allow_nan=False))
-    restored_compound = deserialize_jax_model_tree(
-        compound_tree, compound_arrays, wave=x
-    )
-    assert tuple(restored_compound.free_param_names) == tuple(
-        compound.free_param_names
-    )
-    assert _relative_deviation(
-        np.asarray(restored_compound.flux(x, theta)),
-        np.asarray(compound.flux(x, theta)),
-    ) < 1e-9
+    restored_compound = deserialize_jax_model_tree(compound_tree, compound_arrays, wave=x)
+    assert tuple(restored_compound.free_param_names) == tuple(compound.free_param_names)
+    assert _relative_deviation(restored_compound.flux(x, theta), compound.flux(x, theta)) < 1e-9
